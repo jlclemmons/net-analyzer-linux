@@ -1,0 +1,4 @@
+# Cross-compiling net-ui for the FLX1s (arm64). Target-scoped, so native
+# x86_64 builds are unaffected.
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
