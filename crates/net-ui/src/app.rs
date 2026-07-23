@@ -771,6 +771,14 @@ impl AppModel {
         if let Some(model) = &modem.model {
             lines.push(format!("Model: {model}"));
         }
+        // Only worth a line of its own when it isn't already the title.
+        if let Some(platform) = &modem.platform {
+            if modem.model.is_some() || modem.manufacturer.is_some() || modem.name.is_some() {
+                lines.push(format!("Platform: {platform}"));
+            } else if let Some(vendor) = modem.platform_vendor() {
+                lines.push(format!("Platform: {vendor} (SoC-integrated modem)"));
+            }
+        }
         if let Some(revision) = &modem.revision {
             lines.push(format!("Firmware: {revision}"));
         }

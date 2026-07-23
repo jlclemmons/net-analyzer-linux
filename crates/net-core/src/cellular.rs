@@ -39,19 +39,63 @@ pub struct Modem {
     pub software_version: Option<String>,
     pub online: bool,
     pub powered: bool,
+    /// oFono's object path, e.g. `/ril_0`.
+    pub path: String,
+    /// The host SoC, as `vendor,model` from the device tree — only populated
+    /// for RIL/binder modems, where the modem *is* a subsystem of the SoC and
+    /// so this genuinely identifies it. Left `None` for anything attached
+    /// externally (a USB dongle), where the host's SoC says nothing about the
+    /// modem.
+    pub platform: Option<String>,
 }
 
 impl Modem {
-    /// Best available human-readable name for the modem. RIL/binder modems
-    /// leave `Name` empty and only fill in the baseband revision, so fall
-    /// back through the other identity properties before giving up.
+    /// Best available human-readable name for the modem.
+    ///
+    /// RIL/binder modems leave `Name`, `Model` and `Manufacturer` all empty —
+    /// MediaTek's firmware answers the AT identity commands with the literal
+    /// placeholders `MTK1`/`MTK2` — so the SoC model is used instead. The
+    /// firmware revision is deliberately *not* a fallback: a version string
+    /// makes a poor title, and it's shown as its own field regardless.
     pub fn display_name(&self) -> Option<&str> {
-        [&self.name, &self.model, &self.manufacturer, &self.revision]
+        [&self.name, &self.model, &self.manufacturer]
             .into_iter()
             .flatten()
             .map(String::as_str)
             .find(|s| !s.is_empty())
+            .or_else(|| self.platform_model())
     }
+
+    /// Just the model half of [`Self::platform`] — `MT6877` out of
+    /// `mediatek,MT6877`.
+    pub fn platform_model(&self) -> Option<&str> {
+        self.platform
+            .as_deref()
+            .and_then(|p| p.split_once(',').map(|(_, model)| model))
+            .filter(|model| !model.is_empty())
+    }
+
+    /// The vendor half — `mediatek` out of `mediatek,MT6877`.
+    pub fn platform_vendor(&self) -> Option<&str> {
+        self.platform
+            .as_deref()
+            .and_then(|p| p.split_once(',').map(|(vendor, _)| vendor))
+            .filter(|vendor| !vendor.is_empty())
+    }
+}
+
+/// Reads the SoC's `vendor,model` from the device tree.
+///
+/// A device tree's `compatible` is a NUL-separated list ordered most-specific
+/// first — `furilabs,flx1s` then `mediatek,MT6877` — so the *last* entry is
+/// the SoC rather than the board. Absent on x86, which is the desired
+/// outcome: there is no SoC-integrated modem to describe there.
+fn soc_compatible() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/device-tree/compatible").ok()?;
+    raw.split('\0')
+        .filter(|entry| !entry.trim().is_empty())
+        .next_back()
+        .map(|entry| entry.trim().to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -277,6 +321,14 @@ pub async fn fetch() -> anyhow::Result<CellularInfo> {
         software_version: opt_string(&props, "SoftwareVersionNumber"),
         online: prop_bool(&props, "Online"),
         powered: prop_bool(&props, "Powered"),
+        path: path.to_string(),
+        // Gated on the RIL/binder path: for an externally attached modem the
+        // host's SoC would be a misleading thing to label it with.
+        platform: path
+            .as_str()
+            .starts_with("/ril")
+            .then(soc_compatible)
+            .flatten(),
     });
 
     let mut info = CellularInfo {
@@ -508,4 +560,56 @@ fn opt_i32(props: &HashMap<String, OwnedValue>, key: &str) -> Option<i32> {
 
 fn opt_i64(props: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
     props.get(key).and_then(|v| i64::try_from(v.clone()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ril_modem(platform: Option<&str>) -> Modem {
+        Modem {
+            revision: Some("MOLY.NR15.R3.MP.V189".into()),
+            path: "/ril_0".into(),
+            platform: platform.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// The FLX1s case: oFono supplies no name/model/manufacturer at all, so
+    /// the SoC names the modem. Crucially the firmware revision must NOT be
+    /// used as the title.
+    #[test]
+    fn names_a_ril_modem_after_its_soc() {
+        let modem = ril_modem(Some("mediatek,MT6877"));
+        assert_eq!(modem.display_name(), Some("MT6877"));
+        assert_eq!(modem.platform_vendor(), Some("mediatek"));
+    }
+
+    /// A modem that identifies itself properly keeps its own name.
+    #[test]
+    fn prefers_the_modems_own_identity() {
+        let mut modem = ril_modem(Some("mediatek,MT6877"));
+        modem.model = Some("EM7455".into());
+        assert_eq!(modem.display_name(), Some("EM7455"));
+    }
+
+    /// With no SoC to fall back on (x86, or an external modem), there is no
+    /// title rather than a firmware string standing in for one.
+    #[test]
+    fn declines_to_title_a_modem_with_its_firmware() {
+        assert_eq!(ril_modem(None).display_name(), None);
+    }
+
+    /// The device tree lists board before SoC, and NUL-terminates the last
+    /// entry — so a naive split leaves a trailing empty element.
+    #[test]
+    fn takes_the_soc_not_the_board_from_compatible() {
+        let raw = "furilabs,flx1s\0mediatek,MT6877\0";
+        let last = raw
+            .split('\0')
+            .filter(|e| !e.trim().is_empty())
+            .next_back()
+            .unwrap();
+        assert_eq!(last, "mediatek,MT6877");
+    }
 }
