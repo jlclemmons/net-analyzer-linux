@@ -60,8 +60,8 @@ probes every 2 minutes (real HTTP requests). A header-bar toggle pauses
 everything while diagnosing something, and resuming refreshes immediately.
 
 Packaged as a `.deb` and running on FLX1s hardware, with a `.desktop` entry
-and AppStream metainfo in `data/`, which passes `appstreamcli validate`. The
-app icon is still a generic placeholder.
+and AppStream metainfo in `data/`, which passes `appstreamcli validate`,
+plus a scalable application icon under `data/icons/hicolor/`.
 
 Not yet done: radio signal metrics (RSRP/RSRQ/SINR) and serving cell ID/TAC.
 oFono's `NetworkMonitor` and `org.nemomobile.ofono.CellInfo` both return
