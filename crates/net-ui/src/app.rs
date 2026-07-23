@@ -1,3 +1,7 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
 use adw::prelude::*;
 use relm4::gtk;
 use relm4::gtk::glib;
@@ -74,6 +78,72 @@ impl DiagTool {
             _ => &[],
         }
     }
+}
+
+/// Rebuilds a list only when its data actually changed, and keeps the
+/// scroll position across the rebuild.
+///
+/// Both halves exist because of auto-refresh: without the change check a
+/// page would drop the user's text selection every few seconds, and without
+/// the scroll restore it would jump back to the top mid-read.
+fn rebuild_if_changed(
+    container: &gtk::Box,
+    signature: &mut String,
+    next: String,
+    build: impl FnOnce(&gtk::Box),
+) {
+    if *signature == next {
+        return;
+    }
+    *signature = next;
+
+    // `ancestor`, not `parent`: a ScrolledWindow wraps a non-scrollable child
+    // like a Box in an implicit GtkViewport, so the ScrolledWindow is two
+    // levels up rather than one.
+    let scrolled = container
+        .ancestor(gtk::ScrolledWindow::static_type())
+        .and_downcast::<gtk::ScrolledWindow>();
+    let offset = scrolled.as_ref().map(|s| s.vadjustment().value());
+
+    build(container);
+
+    if let (Some(scrolled), Some(offset)) = (scrolled, offset) {
+        if offset > 0.0 {
+            restore_scroll(&scrolled, offset);
+        }
+    }
+}
+
+/// Puts the scroll position back after a rebuild.
+///
+/// The adjustment's `upper` is only recomputed once the new children have
+/// been allocated, and setting a value beyond the current `upper` silently
+/// clamps — so restoring once, immediately, lands at the top. This sets it
+/// now (usually right, since a rebuild's content is near-identical in
+/// height) and again on the next `changed`, which is emitted when the
+/// adjustment's bounds are recalculated.
+fn restore_scroll(scrolled: &gtk::ScrolledWindow, offset: f64) {
+    fn apply(adjustment: &gtk::Adjustment, offset: f64) {
+        let max = (adjustment.upper() - adjustment.page_size()).max(0.0);
+        adjustment.set_value(offset.min(max));
+    }
+
+    let adjustment = scrolled.vadjustment();
+    apply(&adjustment, offset);
+
+    let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
+    let id = adjustment.connect_changed({
+        let handler = Rc::clone(&handler);
+        move |adjustment| {
+            apply(adjustment, offset);
+            // One correction is enough; staying connected would fight the
+            // user's own scrolling.
+            if let Some(id) = handler.borrow_mut().take() {
+                adjustment.disconnect(id);
+            }
+        }
+    });
+    *handler.borrow_mut() = Some(id);
 }
 
 /// Escapes text from an untrusted/external source (WiFi SSIDs, interface
@@ -396,6 +466,71 @@ impl SpeedState {
     }
 }
 
+/// Which page is on screen. Auto-refresh only runs for the visible one:
+/// scanning WiFi or polling the modem while the user is on the Speed Test
+/// page would cost battery for data nobody is looking at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Wifi,
+    Cellular,
+    Other,
+}
+
+impl Page {
+    fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some("overview") => Page::Overview,
+            Some("wifi") => Page::Wifi,
+            Some("cellular") => Page::Cellular,
+            _ => Page::Other,
+        }
+    }
+}
+
+/// Interfaces are a sysfs read plus a couple of NetworkManager property
+/// lookups — cheap enough to poll at a rate that feels live.
+const IFACE_INTERVAL: Duration = Duration::from_secs(2);
+/// Modem state is a handful of D-Bus property reads. The one expensive part,
+/// the AT firmware-date query, is cached in net-core after the first fetch.
+const CELLULAR_INTERVAL: Duration = Duration::from_secs(3);
+/// A WiFi refresh actively requests a scan and waits for it to settle, which
+/// costs radio time and battery — so it runs far less often than the rest.
+const WIFI_INTERVAL: Duration = Duration::from_secs(20);
+/// The internet probes make real HTTP requests to a third party. Rechecking
+/// every couple of minutes is plenty for "am I online and behind what".
+const INTERNET_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Tracks one auto-refreshed source: when it last completed, and whether a
+/// fetch is in flight. The in-flight flag is what stops a slow source (a WiFi
+/// scan, or an internet probe on a dead link) from queueing up duplicate
+/// requests behind itself.
+#[derive(Debug, Default)]
+struct Poll {
+    last: Option<Instant>,
+    in_flight: bool,
+}
+
+impl Poll {
+    /// Runs when nothing is already in flight, and either it's never run,
+    /// the interval has elapsed, or the caller is forcing it. The in-flight
+    /// guard is never bypassed — `force` only overrides the interval.
+    fn should_run(&self, interval: Duration, force: bool) -> bool {
+        // `map_or(true, ..)` rather than `is_none_or`, which is newer
+        // than this workspace's declared MSRV of 1.80.
+        !self.in_flight && (force || self.last.map_or(true, |last| last.elapsed() >= interval))
+    }
+
+    fn start(&mut self) {
+        self.in_flight = true;
+    }
+
+    fn finish(&mut self) {
+        self.in_flight = false;
+        self.last = Some(Instant::now());
+    }
+}
+
 pub struct AppModel {
     interfaces: Loading<Vec<Interface>>,
     internet: Loading<InternetStatus>,
@@ -416,6 +551,22 @@ pub struct AppModel {
     /// these are subscriber-identifying, and this is a page people screenshot
     /// when asking for help.
     reveal_identifiers: bool,
+    visible_page: Page,
+    iface_poll: Poll,
+    wifi_poll: Poll,
+    cellular_poll: Poll,
+    internet_poll: Poll,
+    /// Debug renderings of the data each page was last built from. Auto-
+    /// refresh re-fetches on a timer whether or not anything changed, and
+    /// rebuilding the widget tree throws away scroll position and any text
+    /// the user had selected — so an unchanged fetch must not touch the UI.
+    /// Freezes auto-refresh. Worth having because the pages update
+    /// underneath you: while reading a reading, or mid-selection of an
+    /// identifier, a rebuild is actively unhelpful.
+    paused: bool,
+    overview_sig: String,
+    wifi_sig: String,
+    cellular_sig: String,
 }
 
 #[derive(Debug)]
@@ -428,6 +579,10 @@ pub enum AppMsg {
     RunSpeedTest,
     RevealIdentifiers(bool),
     DnsRecordTypeChanged(u32),
+    /// Fired once a second; decides what, if anything, is due a refresh.
+    Tick,
+    PageChanged(Option<String>),
+    PauseToggled(bool),
 }
 
 #[derive(Debug)]
@@ -603,6 +758,67 @@ impl AppModel {
         body.set_selectable(true);
         container.append(&body);
         container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    }
+
+    /// Starts whichever fetches `page` needs and are due.
+    ///
+    /// `force` bypasses the interval check but never the in-flight guard —
+    /// used at startup, where nothing has run yet.
+    fn dispatch(&mut self, sender: &ComponentSender<Self>, page: Page, force: bool) {
+        // Guarded here rather than at each call site so a future caller
+        // can't forget it. `force` deliberately overrides, which is what
+        // startup and resume both need.
+        if self.paused && !force {
+            return;
+        }
+
+        match page {
+            Page::Overview => {
+                if self.iface_poll.should_run(IFACE_INTERVAL, force) {
+                    self.iface_poll.start();
+                    sender.oneshot_command(async {
+                        AppCmd::IfacesLoaded(
+                            net_core::iface::list_interfaces()
+                                .await
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+                if self.internet_poll.should_run(INTERNET_INTERVAL, force) {
+                    self.internet_poll.start();
+                    sender.oneshot_command(async {
+                        AppCmd::InternetLoaded(
+                            net_core::internet::fetch()
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Page::Wifi => {
+                if self.wifi_poll.should_run(WIFI_INTERVAL, force) {
+                    self.wifi_poll.start();
+                    sender.oneshot_command(async {
+                        AppCmd::WifiLoaded(net_core::wifi::fetch().await.map_err(|e| e.to_string()))
+                    });
+                }
+            }
+            Page::Cellular => {
+                if self.cellular_poll.should_run(CELLULAR_INTERVAL, force) {
+                    self.cellular_poll.start();
+                    sender.oneshot_command(async {
+                        AppCmd::CellularLoaded(
+                            net_core::cellular::fetch()
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| e.to_string()),
+                        )
+                    });
+                }
+            }
+            Page::Other => {}
+        }
     }
 
     /// Placeholder for the query field. DNS delegates to the record type,
@@ -1093,12 +1309,26 @@ impl Component for AppModel {
                     #[wrap(Some)]
                     set_title_widget = &adw::WindowTitle {
                         set_title: "Net Analyzer",
+                        #[watch]
+                        set_subtitle: if model.paused { "Paused" } else { "" },
                     },
-                    pack_end = &gtk::Button {
-                        set_icon_name: "view-refresh-symbolic",
-                        set_tooltip_text: Some("Refresh"),
-                        connect_clicked[sender] => move |_| {
-                            sender.input(AppMsg::Refresh);
+                    pack_end = &gtk::ToggleButton {
+                        // The icon shows the action, not the state: a pause
+                        // glyph while running, a play glyph once frozen.
+                        #[watch]
+                        set_icon_name: if model.paused {
+                            "media-playback-start-symbolic"
+                        } else {
+                            "media-playback-pause-symbolic"
+                        },
+                        #[watch]
+                        set_tooltip_text: Some(if model.paused {
+                            "Resume automatic updates"
+                        } else {
+                            "Pause automatic updates"
+                        }),
+                        connect_toggled[sender] => move |button| {
+                            sender.input(AppMsg::PauseToggled(button.is_active()));
                         },
                     },
                 },
@@ -1319,6 +1549,15 @@ impl Component for AppModel {
             lan_result: None,
             speed_state: SpeedState::Idle,
             reveal_identifiers: false,
+            visible_page: Page::Overview,
+            iface_poll: Poll::default(),
+            wifi_poll: Poll::default(),
+            cellular_poll: Poll::default(),
+            internet_poll: Poll::default(),
+            paused: false,
+            overview_sig: String::new(),
+            wifi_sig: String::new(),
+            cellular_sig: String::new(),
         };
 
         let widgets = view_output!();
@@ -1328,6 +1567,27 @@ impl Component for AppModel {
         model.rebuild_cellular_list(&widgets.cellular_list, &sender);
 
         let _ = root;
+
+        // Track which page is on screen, so auto-refresh only polls what the
+        // user is actually looking at.
+        let page_sender = sender.clone();
+        widgets
+            .view_stack
+            .connect_visible_child_name_notify(move |stack| {
+                page_sender.input(AppMsg::PageChanged(
+                    stack.visible_child_name().map(|n| n.to_string()),
+                ));
+            });
+
+        // One tick a second drives everything; each source decides for itself
+        // whether enough time has passed, so this stays a single timer rather
+        // than one per page.
+        let tick_sender = sender.clone();
+        glib::timeout_add_seconds_local(1, move || {
+            tick_sender.input(AppMsg::Tick);
+            glib::ControlFlow::Continue
+        });
+
         sender.input(AppMsg::Refresh);
 
         ComponentParts { model, widgets }
@@ -1351,37 +1611,35 @@ impl Component for AppModel {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
             AppMsg::Refresh => {
-                self.interfaces = Loading::Loading;
-                self.internet = Loading::Loading;
-                self.wifi = Loading::Loading;
-                self.cellular = Loading::Loading;
-
-                sender.oneshot_command(async {
-                    AppCmd::IfacesLoaded(
-                        net_core::iface::list_interfaces()
-                            .await
-                            .map_err(|e| e.to_string()),
-                    )
-                });
-                sender.oneshot_command(async {
-                    AppCmd::InternetLoaded(
-                        net_core::internet::fetch()
-                            .await
-                            .map(Box::new)
-                            .map_err(|e| e.to_string()),
-                    )
-                });
-                sender.oneshot_command(async {
-                    AppCmd::WifiLoaded(net_core::wifi::fetch().await.map_err(|e| e.to_string()))
-                });
-                sender.oneshot_command(async {
-                    AppCmd::CellularLoaded(
-                        net_core::cellular::fetch()
-                            .await
-                            .map(Box::new)
-                            .map_err(|e| e.to_string()),
-                    )
-                });
+                // Startup only: every page is populated once so switching
+                // tabs shows data immediately rather than an empty frame.
+                // After this, refreshes are driven per-source by Tick.
+                self.dispatch(&sender, Page::Overview, true);
+                self.dispatch(&sender, Page::Wifi, true);
+                self.dispatch(&sender, Page::Cellular, true);
+            }
+            AppMsg::PageChanged(name) => {
+                let page = Page::from_name(name.as_deref());
+                if page != self.visible_page {
+                    self.visible_page = page;
+                    // Refresh on arrival if what's shown is already stale,
+                    // so a tab doesn't sit on a minutes-old reading waiting
+                    // for its next interval.
+                    self.dispatch(&sender, page, false);
+                }
+            }
+            AppMsg::PauseToggled(paused) => {
+                self.paused = paused;
+                // Resuming refreshes at once rather than leaving the user
+                // looking at however stale the frozen data had become.
+                if !paused {
+                    let page = self.visible_page;
+                    self.dispatch(&sender, page, true);
+                }
+            }
+            AppMsg::Tick => {
+                let page = self.visible_page;
+                self.dispatch(&sender, page, false);
             }
             AppMsg::RevealIdentifiers(reveal) => {
                 self.reveal_identifiers = reveal;
@@ -1544,13 +1802,29 @@ impl Component for AppModel {
         let is_cellular = matches!(message, AppCmd::CellularLoaded(_));
         self.update_cmd(message, sender.clone(), root);
         if is_wifi {
-            self.rebuild_wifi_list(&widgets.wifi_list);
+            let sig = format!("{:?}", self.wifi);
+            let mut current = std::mem::take(&mut self.wifi_sig);
+            rebuild_if_changed(&widgets.wifi_list, &mut current, sig, |c| {
+                self.rebuild_wifi_list(c)
+            });
+            self.wifi_sig = current;
         }
         if is_ifaces {
-            self.rebuild_overview_list(&widgets.overview_list);
+            // Overview renders both sources, so its signature covers both.
+            let sig = format!("{:?}{:?}", self.interfaces, self.internet);
+            let mut current = std::mem::take(&mut self.overview_sig);
+            rebuild_if_changed(&widgets.overview_list, &mut current, sig, |c| {
+                self.rebuild_overview_list(c)
+            });
+            self.overview_sig = current;
         }
         if is_cellular {
-            self.rebuild_cellular_list(&widgets.cellular_list, &sender);
+            let sig = format!("{:?}{}", self.cellular, self.reveal_identifiers);
+            let mut current = std::mem::take(&mut self.cellular_sig);
+            rebuild_if_changed(&widgets.cellular_list, &mut current, sig, |c| {
+                self.rebuild_cellular_list(c, &sender)
+            });
+            self.cellular_sig = current;
         }
         self.update_view(widgets, sender);
     }
@@ -1563,24 +1837,28 @@ impl Component for AppModel {
     ) {
         match msg {
             AppCmd::IfacesLoaded(result) => {
+                self.iface_poll.finish();
                 self.interfaces = match result {
                     Ok(v) => Loading::Loaded(v),
                     Err(e) => Loading::Failed(e),
                 };
             }
             AppCmd::InternetLoaded(result) => {
+                self.internet_poll.finish();
                 self.internet = match result {
                     Ok(v) => Loading::Loaded(*v),
                     Err(e) => Loading::Failed(e),
                 };
             }
             AppCmd::WifiLoaded(result) => {
+                self.wifi_poll.finish();
                 self.wifi = match result {
                     Ok(v) => Loading::Loaded(v),
                     Err(e) => Loading::Failed(e),
                 };
             }
             AppCmd::CellularLoaded(result) => {
+                self.cellular_poll.finish();
                 self.cellular = match result {
                     Ok(v) => Loading::Loaded(*v),
                     Err(e) => Loading::Failed(e),

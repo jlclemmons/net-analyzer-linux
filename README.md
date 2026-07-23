@@ -52,6 +52,13 @@ TXT, NS, CNAME, SOA and PTR rather than addresses alone. A name that exists
 but has no records of the requested type reports as an empty result, not an
 error — that's the answer to the question, not a failure.
 
+**Auto-refresh (done):** Overview, WiFi and Cellular update on their own, so
+there is no refresh button. Only the visible page polls, and each source runs
+at its own interval — interfaces every 2s and the modem every 3s (cheap local
+reads), WiFi every 20s (it requests an active radio scan), and the internet
+probes every 2 minutes (real HTTP requests). A header-bar toggle pauses
+everything while diagnosing something, and resuming refreshes immediately.
+
 Packaged as a `.deb` and running on FLX1s hardware, with a `.desktop` entry
 and AppStream metainfo in `data/`. The app icon is still a generic
 placeholder, and the metainfo has no `<url type="homepage"/>` because the

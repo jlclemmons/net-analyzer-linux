@@ -9,6 +9,7 @@
 //! `Option`al and a missing one is a normal outcome, not an error.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use zbus::proxy;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -89,6 +90,18 @@ impl Modem {
     }
 }
 
+/// Firmware identity cannot change while the modem is up, and each query is a
+/// real AT round-trip to the modem rather than a daemon property read. With
+/// the page auto-refreshing every few seconds, asking every time would mean
+/// continuously talking to the modem for a value that never changes — so it's
+/// asked once per modem and reused.
+///
+/// Failures are cached too: the query is already gated on the interface
+/// existing, so a failure means the modem didn't answer, and retrying that
+/// every few seconds is precisely what shouldn't happen. Restarting the app
+/// re-asks.
+static FIRMWARE_DATE_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
 /// Asks the modem when its firmware was built.
 ///
 /// Wrapped in its own timeout: this is the one call here that goes out to the
@@ -96,6 +109,24 @@ impl Modem {
 /// the whole Cellular page. Any failure is `None` — the date is a nicety, and
 /// nothing else on the page depends on it.
 async fn firmware_build_date(conn: &Connection, path: &OwnedObjectPath) -> Option<String> {
+    let cache = FIRMWARE_DATE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = path.to_string();
+
+    if let Ok(cached) = cache.lock() {
+        if let Some(date) = cached.get(&key) {
+            return date.clone();
+        }
+    }
+
+    let date = query_firmware_build_date(conn, path).await;
+
+    if let Ok(mut cached) = cache.lock() {
+        cached.insert(key, date.clone());
+    }
+    date
+}
+
+async fn query_firmware_build_date(conn: &Connection, path: &OwnedObjectPath) -> Option<String> {
     let proxy = FuriLabsAtProxy::builder(conn)
         .path(path.clone())
         .ok()?
@@ -141,11 +172,14 @@ fn parse_cgmr_date(response: &str) -> Option<String> {
 /// the SoC rather than the board. Absent on x86, which is the desired
 /// outcome: there is no SoC-integrated modem to describe there.
 fn soc_compatible() -> Option<String> {
-    let raw = std::fs::read_to_string("/proc/device-tree/compatible").ok()?;
-    raw.split('\0')
-        .filter(|entry| !entry.trim().is_empty())
-        .next_back()
-        .map(|entry| entry.trim().to_string())
+    static SOC: OnceLock<Option<String>> = OnceLock::new();
+    SOC.get_or_init(|| {
+        let raw = std::fs::read_to_string("/proc/device-tree/compatible").ok()?;
+        raw.split('\0')
+            .rfind(|entry| !entry.trim().is_empty())
+            .map(|entry| entry.trim().to_string())
+    })
+    .clone()
 }
 
 #[derive(Debug, Clone)]
@@ -695,11 +729,7 @@ mod tests {
     #[test]
     fn takes_the_soc_not_the_board_from_compatible() {
         let raw = "furilabs,flx1s\0mediatek,MT6877\0";
-        let last = raw
-            .split('\0')
-            .filter(|e| !e.trim().is_empty())
-            .next_back()
-            .unwrap();
+        let last = raw.split('\0').rfind(|e| !e.trim().is_empty()).unwrap();
         assert_eq!(last, "mediatek,MT6877");
     }
 }
