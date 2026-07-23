@@ -4,6 +4,21 @@ An adaptive network diagnostics tool for GNOME and Phosh (FuriOS/FLX1s), in
 the vein of Android's Net Analyzer. Built with Rust, [zbus](https://crates.io/crates/zbus),
 and [Relm4](https://relm4.org/)/libadwaita.
 
+## Screenshots
+
+Running on a FuriPhone FLX1s (Phosh, dark theme). Public addresses, BSSIDs and
+network names are redacted.
+
+<p align="center">
+  <img src="docs/screenshots/overview.png" width="160" alt="Overview — interfaces and the Internet section">
+  <img src="docs/screenshots/wifi.png" width="160" alt="WiFi — networks grouped by SSID">
+  <img src="docs/screenshots/cellular.png" width="160" alt="Cellular — modem, SIM, IMS and packet data">
+  <img src="docs/screenshots/diagnostics.png" width="160" alt="Diagnostics — DNS lookup">
+  <img src="docs/screenshots/speed-test.png" width="160" alt="Speed Test">
+</p>
+
+<p align="center"><sub>Overview · WiFi · Cellular · Diagnostics · Speed Test</sub></p>
+
 ## Layout
 
 - **`net-core`** — headless backend: NetworkManager D-Bus (WiFi, interface
