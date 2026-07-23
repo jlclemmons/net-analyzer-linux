@@ -60,10 +60,8 @@ probes every 2 minutes (real HTTP requests). A header-bar toggle pauses
 everything while diagnosing something, and resuming refreshes immediately.
 
 Packaged as a `.deb` and running on FLX1s hardware, with a `.desktop` entry
-and AppStream metainfo in `data/`. The app icon is still a generic
-placeholder, and the metainfo has no `<url type="homepage"/>` because the
-repository has no public home yet — that's the one outstanding
-`appstreamcli validate` warning.
+and AppStream metainfo in `data/`, which passes `appstreamcli validate`. The
+app icon is still a generic placeholder.
 
 Not yet done: radio signal metrics (RSRP/RSRQ/SINR) and serving cell ID/TAC.
 oFono's `NetworkMonitor` and `org.nemomobile.ofono.CellInfo` both return

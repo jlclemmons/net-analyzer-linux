@@ -33,6 +33,10 @@
 
   <launchable type="desktop-id">net.antisocialparadise.NetAnalyzer.desktop</launchable>
 
+  <url type="homepage">https://git.antisocialparadise.net/jeff/net-analyzer</url>
+  <url type="vcs-browser">https://git.antisocialparadise.net/jeff/net-analyzer</url>
+  <url type="bugtracker">https://git.antisocialparadise.net/jeff/net-analyzer/issues</url>
+
   <categories>
     <category>Network</category>
     <category>Utility</category>
