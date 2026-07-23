@@ -11,6 +11,9 @@ description = "Adaptive network diagnostics for GNOME and Phosh"
 name = "net-analyzer"
 path = "src/main.rs"
 
+[build-dependencies]
+glib-build-tools = "0.22"
+
 [package.metadata.deb]
 # The crate is net-ui but the product — and the binary — is net-analyzer.
 name = "net-analyzer"

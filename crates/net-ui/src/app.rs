@@ -181,6 +181,21 @@ fn load_css() {
     }
 }
 
+/// Registers the bundled icons (the full-arrow glyphs for the speed test) and
+/// makes them findable by name. They're compiled into the binary rather than
+/// shipped as theme files so they resolve identically in a dev build and an
+/// installed one, and because the stock cross-theme icon set has only
+/// chevrons — no full arrows. Authored in Adwaita's symbolic format, so they
+/// recolor with the light/dark theme like any other symbolic icon.
+fn register_icons() {
+    gtk::gio::resources_register_include!("icons.gresource")
+        .expect("bundled icon resource should register");
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::IconTheme::for_display(&display)
+            .add_resource_path("/net/antisocialparadise/NetAnalyzer/icons");
+    }
+}
+
 /// The theme's five-step signal icons, indexed by percentage. Used for both
 /// cellular strength and WiFi, since the two share the same 0–100 scale here.
 fn signal_icon(prefix: &str, strength: u8) -> String {
@@ -1613,6 +1628,12 @@ impl Component for AppModel {
                                     add_css_class: "dim-label",
                                     set_label: "Download Mbps",
                                 },
+                                gtk::Image {
+                                    set_icon_name: Some("na-arrow-down-symbolic"),
+                                    set_pixel_size: 28,
+                                    set_halign: gtk::Align::Center,
+                                    set_margin_top: 2,
+                                },
                             },
 
                             gtk::Box {
@@ -1627,6 +1648,12 @@ impl Component for AppModel {
                                 gtk::Label {
                                     add_css_class: "dim-label",
                                     set_label: "Upload Mbps",
+                                },
+                                gtk::Image {
+                                    set_icon_name: Some("na-arrow-up-symbolic"),
+                                    set_pixel_size: 28,
+                                    set_halign: gtk::Align::Center,
+                                    set_margin_top: 2,
                                 },
                             },
                         },
@@ -1646,6 +1673,18 @@ impl Component for AppModel {
                             connect_clicked[sender] => move |_| {
                                 sender.input(AppMsg::RunSpeedTest);
                             },
+                        },
+
+                        // Names the third party so it's clear where the test
+                        // traffic goes and whose numbers these are.
+                        gtk::Label {
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 8,
+                            add_css_class: "dim-label",
+                            add_css_class: "caption",
+                            set_wrap: true,
+                            set_justify: gtk::Justification::Center,
+                            set_label: "Measured against Cloudflare\n(speed.cloudflare.com)",
                         },
                     },
                 },
@@ -1692,6 +1731,7 @@ impl Component for AppModel {
         };
 
         let widgets = view_output!();
+        register_icons();
         load_css();
         widgets.switcher_bar.set_stack(Some(&widgets.view_stack));
         model.rebuild_overview_list(&widgets.overview_list);

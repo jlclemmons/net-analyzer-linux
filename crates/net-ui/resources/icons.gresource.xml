@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/net/antisocialparadise/NetAnalyzer/icons">
+    <file>scalable/actions/na-arrow-down-symbolic.svg</file>
+    <file>scalable/actions/na-arrow-up-symbolic.svg</file>
+  </gresource>
+</gresources>
