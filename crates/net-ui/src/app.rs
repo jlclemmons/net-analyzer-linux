@@ -161,22 +161,120 @@ fn status_label(text: &str) -> gtk::Label {
     label
 }
 
+/// The app's own style tweaks, loaded once. Deliberately tiny: `.card` and
+/// `.dim-label` come from libadwaita, and all this adds is the interior
+/// padding a bare `.card` box lacks.
+const APP_CSS: &str = "
+.na-card { padding: 12px; }
+.na-section-icon { margin-top: 1px; }
+";
+
+fn load_css() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(APP_CSS);
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+/// The theme's five-step signal icons, indexed by percentage. Used for both
+/// cellular strength and WiFi, since the two share the same 0–100 scale here.
+fn signal_icon(prefix: &str, strength: u8) -> String {
+    let level = match strength {
+        0 => "none",
+        1..=25 => "weak",
+        26..=50 => "ok",
+        51..=75 => "good",
+        _ => "excellent",
+    };
+    format!("{prefix}-signal-{level}-symbolic")
+}
+
+/// A page header: a leading icon, a bold title, and an optional dim subtitle
+/// beneath it — the "who/what am I looking at" line that a bare bold label
+/// doesn't convey.
+fn page_header(icon: &str, title: &str, subtitle: Option<&str>) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+
+    let image = gtk::Image::from_icon_name(icon);
+    image.set_pixel_size(32);
+    image.set_valign(gtk::Align::Center);
+    row.append(&image);
+
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    text.set_valign(gtk::Align::Center);
+    let title_label = gtk::Label::new(None);
+    title_label.set_markup(&format!("<b>{}</b>", escape(title)));
+    title_label.add_css_class("title-4");
+    title_label.set_halign(gtk::Align::Start);
+    title_label.set_wrap(true);
+    text.append(&title_label);
+    if let Some(subtitle) = subtitle {
+        let sub = gtk::Label::new(Some(subtitle));
+        sub.add_css_class("dim-label");
+        sub.set_halign(gtk::Align::Start);
+        sub.set_wrap(true);
+        text.append(&sub);
+    }
+    row.append(&text);
+
+    row
+}
+
+/// A section heading: a symbolic icon and a bold title in a row. The icon is
+/// what stops each section reading as one more undifferentiated block of
+/// text. Every icon name used here is verified present in both the desktop
+/// Adwaita theme and FuriOS's, since the two don't carry the same set.
+fn section_heading(icon: &str, title: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+
+    let image = gtk::Image::from_icon_name(icon);
+    image.add_css_class("dim-label");
+    image.add_css_class("na-section-icon");
+    image.set_valign(gtk::Align::Start);
+    row.append(&image);
+
+    let label = gtk::Label::new(Some(title));
+    label.add_css_class("heading");
+    label.set_halign(gtk::Align::Start);
+    label.set_wrap(true);
+    row.append(&label);
+
+    row
+}
+
+/// Wraps section content in a padded card, the visual unit that makes the
+/// pages read as grouped panels rather than a run of text. Cards separate
+/// themselves, so callers append them straight into a spaced container with
+/// no rules in between.
+fn card(child: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    outer.add_css_class("card");
+    outer.add_css_class("na-card");
+    outer.append(child);
+    outer
+}
+
 /// Builds an "IPv4"/"IPv6" sub-block for one interface — `None` if that
 /// family has no addresses at all, since a heading with nothing under it is
 /// just noise. Gateway/DNS are shown even when absent ("none"), since for a
 /// family that *does* have an address, a missing gateway or DNS is itself
 /// useful diagnostic information, not clutter.
-fn family_section(heading: &str, info: &net_core::iface::IpFamilyInfo) -> Option<gtk::Box> {
+fn family_section(
+    icon: &str,
+    heading: &str,
+    info: &net_core::iface::IpFamilyInfo,
+) -> Option<gtk::Box> {
     if info.addresses.is_empty() {
         return None;
     }
 
-    let section = gtk::Box::new(gtk::Orientation::Vertical, 2);
-
-    let heading_label = gtk::Label::new(Some(heading));
-    heading_label.set_halign(gtk::Align::Start);
-    heading_label.add_css_class("heading");
-    section.append(&heading_label);
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    section.append(&section_heading(icon, heading));
 
     let mut lines: Vec<String> = info
         .addresses
@@ -206,21 +304,18 @@ fn family_section(heading: &str, info: &net_core::iface::IpFamilyInfo) -> Option
 /// A titled block of `key: value` lines — the shape every cellular section
 /// takes. Returns `None` when there's nothing to say, so callers can chain
 /// sections without each one guarding itself.
-fn info_section(heading: &str, lines: Vec<String>) -> Option<gtk::Box> {
+fn info_section(icon: &str, heading: &str, lines: Vec<String>) -> Option<gtk::Box> {
     if lines.is_empty() {
         return None;
     }
 
-    let section = gtk::Box::new(gtk::Orientation::Vertical, 2);
-
-    let heading_label = gtk::Label::new(Some(heading));
-    heading_label.set_halign(gtk::Align::Start);
-    heading_label.add_css_class("heading");
-    section.append(&heading_label);
+    let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    inner.append(&section_heading(icon, heading));
 
     let body = status_label(&lines.join("\n"));
     body.set_selectable(true);
-    section.append(&body);
+    inner.append(&body);
+    let section = card(&inner);
 
     Some(section)
 }
@@ -347,7 +442,7 @@ fn context_section(context: &CellularContext) -> Option<gtk::Box> {
     lines.extend(context_settings_lines("IPv4", context.ipv4.as_ref()));
     lines.extend(context_settings_lines("IPv6", context.ipv6.as_ref()));
 
-    info_section(&heading, lines)
+    info_section("preferences-system-network-symbolic", &heading, lines)
 }
 
 fn context_settings_lines(family: &str, settings: Option<&ContextSettings>) -> Vec<String> {
@@ -628,25 +723,26 @@ impl AppModel {
                 container.append(&status_label("No interfaces found."));
             }
             Loading::Loaded(ifaces) => {
-                for (i, iface) in ifaces.iter().enumerate() {
-                    if i > 0 {
-                        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-                    }
+                for iface in ifaces.iter() {
+                    let block = gtk::Box::new(gtk::Orientation::Vertical, 8);
 
-                    let block = gtk::Box::new(gtk::Orientation::Vertical, 6);
-
-                    let kind = match iface.kind {
-                        net_core::iface::InterfaceKind::Wifi => "WiFi",
-                        net_core::iface::InterfaceKind::Cellular => "Cellular",
-                        net_core::iface::InterfaceKind::Clat => "CLAT",
-                        net_core::iface::InterfaceKind::Vpn => "VPN",
-                        net_core::iface::InterfaceKind::Wired => "Ethernet",
+                    let (kind, kind_icon) = match iface.kind {
+                        net_core::iface::InterfaceKind::Wifi => {
+                            ("WiFi", "network-wireless-symbolic")
+                        }
+                        net_core::iface::InterfaceKind::Cellular => {
+                            ("Cellular", "network-cellular-symbolic")
+                        }
+                        net_core::iface::InterfaceKind::Clat => ("CLAT", "network-vpn-symbolic"),
+                        net_core::iface::InterfaceKind::Vpn => ("VPN", "network-vpn-symbolic"),
+                        net_core::iface::InterfaceKind::Wired => {
+                            ("Ethernet", "network-wired-symbolic")
+                        }
                     };
-                    let title = gtk::Label::new(None);
-                    title.set_markup(&format!("<b>{}</b> — {kind}", escape(&iface.name)));
-                    title.set_halign(gtk::Align::Start);
-                    title.set_wrap(true);
-                    block.append(&title);
+                    block.append(&section_heading(
+                        kind_icon,
+                        &format!("{} — {kind}", iface.name),
+                    ));
 
                     let mut basics = vec![
                         format!("State: {}", iface.operstate),
@@ -660,10 +756,14 @@ impl AppModel {
                     }
                     block.append(&status_label(&basics.join("\n")));
 
-                    if let Some(section) = family_section("IPv4", &iface.ipv4) {
+                    if let Some(section) =
+                        family_section("network-receive-symbolic", "IPv4", &iface.ipv4)
+                    {
                         block.append(&section);
                     }
-                    if let Some(section) = family_section("IPv6", &iface.ipv6) {
+                    if let Some(section) =
+                        family_section("network-receive-symbolic", "IPv6", &iface.ipv6)
+                    {
                         block.append(&section);
                     }
 
@@ -673,7 +773,7 @@ impl AppModel {
                         format_bytes(iface.tx_bytes)
                     )));
 
-                    container.append(&block);
+                    container.append(&card(&block));
                 }
             }
         }
@@ -684,24 +784,34 @@ impl AppModel {
     /// "no internet" into a specific one — is something intercepting HTTP,
     /// and is IPv4 being synthesised over IPv6.
     fn append_internet_section(&self, container: &gtk::Box) {
-        let heading = gtk::Label::new(None);
-        heading.set_markup("<b>Internet</b>");
-        heading.set_halign(gtk::Align::Start);
-        container.append(&heading);
+        let inner = gtk::Box::new(gtk::Orientation::Vertical, 6);
 
         let status = match &self.internet {
             Loading::Loading => {
-                container.append(&status_label("Checking connectivity…"));
-                container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                inner.append(&section_heading("content-loading-symbolic", "Internet"));
+                inner.append(&status_label("Checking connectivity…"));
+                container.append(&card(&inner));
                 return;
             }
             Loading::Failed(e) => {
-                container.append(&status_label(&format!("Connectivity check failed: {e}")));
-                container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                inner.append(&section_heading("dialog-warning-symbolic", "Internet"));
+                inner.append(&status_label(&format!("Connectivity check failed: {e}")));
+                container.append(&card(&inner));
                 return;
             }
             Loading::Loaded(status) => status,
         };
+
+        // The heading glyph is the one-glance verdict: a portal or a dead
+        // family is a warning, everything reachable is the plain globe.
+        let online = status.public_v4.is_ok() || status.public_v6.is_ok();
+        let intercepted = matches!(status.portal, PortalStatus::Intercepted { .. });
+        let heading_icon = if intercepted || !online {
+            "dialog-warning-symbolic"
+        } else {
+            "network-transmit-receive-symbolic"
+        };
+        inner.append(&section_heading(heading_icon, "Internet"));
 
         let mut lines = vec![
             format!("Public IPv4: {}", family_result(&status.public_v4)),
@@ -756,8 +866,8 @@ impl AppModel {
 
         let body = status_label(&lines.join("\n"));
         body.set_selectable(true);
-        container.append(&body);
-        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        inner.append(&body);
+        container.append(&card(&inner));
     }
 
     /// Starts whichever fetches `page` needs and are due.
@@ -859,12 +969,11 @@ impl AppModel {
             }
             Loading::Loaded(info) => {
                 if let Some(ssid) = &info.connected_ssid {
-                    let connected = gtk::Label::new(None);
-                    connected.set_markup(&format!("Connected: <b>{}</b>", escape(ssid)));
-                    connected.set_halign(gtk::Align::Start);
-                    connected.set_wrap(true);
-                    container.append(&connected);
-                    container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                    container.append(&page_header(
+                        "network-wireless-symbolic",
+                        ssid,
+                        Some("Connected"),
+                    ));
                 }
 
                 if info.networks.is_empty() {
@@ -872,23 +981,20 @@ impl AppModel {
                     return;
                 }
 
-                for (i, network) in info.networks.iter().enumerate() {
-                    if i > 0 {
-                        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-                    }
-
-                    let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+                for network in info.networks.iter() {
+                    let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
 
                     let name = if network.ssid.is_empty() {
                         "(hidden)".to_string()
                     } else {
-                        escape(&network.ssid)
+                        network.ssid.clone()
                     };
-                    let title = gtk::Label::new(None);
-                    title.set_markup(&format!("<b>{name}</b> — {}", escape(&network.security)));
-                    title.set_halign(gtk::Align::Start);
-                    title.set_wrap(true);
-                    row.append(&title);
+                    // Icon reflects the strongest band seen for this SSID.
+                    let best = network.bands.iter().map(|b| b.strength).max().unwrap_or(0);
+                    row.append(&section_heading(
+                        &signal_icon("network-wireless", best),
+                        &format!("{name} — {}", network.security),
+                    ));
 
                     let bands = network
                         .bands
@@ -935,7 +1041,7 @@ impl AppModel {
                         }
                     }
 
-                    container.append(&row);
+                    container.append(&card(&row));
                 }
             }
         }
@@ -970,14 +1076,32 @@ impl AppModel {
         let reveal = self.reveal_identifiers;
         let mut sections: Vec<gtk::Box> = Vec::new();
 
-        let title = gtk::Label::new(None);
-        title.set_markup(&format!(
-            "<b>{}</b>",
-            escape(modem.display_name().unwrap_or("Cellular modem"))
+        // Header icon reflects the actual signal, and offline/no-registration
+        // gets the offline glyph rather than a misleading full-bars icon.
+        let (header_icon, subtitle) = match &info.network {
+            Some(net) if net.status == "registered" || net.status == "roaming" => (
+                signal_icon("network-cellular", net.strength),
+                Some(format!(
+                    "{} · {}",
+                    if net.operator.is_empty() {
+                        "Unknown operator"
+                    } else {
+                        &net.operator
+                    },
+                    technology_name(&net.technology)
+                )),
+            ),
+            Some(net) => (
+                "network-cellular-offline-symbolic".to_string(),
+                Some(net.status.clone()),
+            ),
+            None => ("network-cellular-offline-symbolic".to_string(), None),
+        };
+        container.append(&page_header(
+            &header_icon,
+            modem.display_name().unwrap_or("Cellular modem"),
+            subtitle.as_deref(),
         ));
-        title.set_halign(gtk::Align::Start);
-        title.set_wrap(true);
-        container.append(&title);
 
         // Modem.
         let mut lines = Vec::new();
@@ -1017,7 +1141,7 @@ impl AppModel {
                 (false, _) => "off",
             }
         ));
-        sections.extend(info_section("Modem", lines));
+        sections.extend(info_section("network-cellular-symbolic", "Modem", lines));
 
         // Network registration.
         if let Some(net) = &info.network {
@@ -1060,7 +1184,11 @@ impl AppModel {
                     lines.push(format!("Last update: {}", format_age(age)));
                 }
             }
-            sections.extend(info_section("Network", lines));
+            sections.extend(info_section(
+                "network-cellular-signal-excellent-symbolic",
+                "Network",
+                lines,
+            ));
         }
 
         // SIM.
@@ -1094,7 +1222,7 @@ impl AppModel {
                     }
                 }
             }
-            sections.extend(info_section("SIM", lines));
+            sections.extend(info_section("user-info-symbolic", "SIM", lines));
         }
 
         // IMS — the thing you actually want to know when calls or texts have
@@ -1106,7 +1234,7 @@ impl AppModel {
             }
             lines.push(format!("VoLTE / VoNR: {}", yes_no(ims.voice_capable)));
             lines.push(format!("SMS over IMS: {}", yes_no(ims.sms_capable)));
-            sections.extend(info_section("IMS", lines));
+            sections.extend(info_section("call-start-symbolic", "IMS", lines));
         }
 
         // Radio access.
@@ -1126,7 +1254,7 @@ impl AppModel {
                         .join(", ")
                 ));
             }
-            sections.extend(info_section("Radio access", lines));
+            sections.extend(info_section("radio-symbolic", "Radio access", lines));
         }
 
         // Packet data.
@@ -1137,17 +1265,20 @@ impl AppModel {
                 format!("Roaming allowed: {}", yes_no(conn.roaming_allowed)),
                 format!("Suspended: {}", yes_no(conn.suspended)),
             ];
-            sections.extend(info_section("Packet data", lines));
+            sections.extend(info_section(
+                "network-transmit-receive-symbolic",
+                "Packet data",
+                lines,
+            ));
         }
 
         for context in &info.contexts {
             sections.extend(context_section(context));
         }
 
-        // A separator before every section, including the first: the modem
-        // name above acts as the page header, not as part of section one.
+        // Cards carry their own visual separation, so they append straight
+        // into the spaced container with no rules between them.
         for section in sections {
-            container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
             container.append(&section);
         }
 
@@ -1561,6 +1692,7 @@ impl Component for AppModel {
         };
 
         let widgets = view_output!();
+        load_css();
         widgets.switcher_bar.set_stack(Some(&widgets.view_stack));
         model.rebuild_overview_list(&widgets.overview_list);
         model.rebuild_wifi_list(&widgets.wifi_list);
