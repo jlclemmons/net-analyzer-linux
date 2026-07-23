@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright 2026 Jeff Clemmons -->
+<component type="desktop-application">
+  <id>net.antisocialparadise.NetAnalyzer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Net Analyzer</name>
+  <summary>Adaptive network diagnostics for GNOME and Phosh</summary>
+
+  <description>
+    <p>
+      Net Analyzer inspects the network a device is actually on: its
+      interfaces and addressing, the WiFi networks in range, the cellular
+      modem's registration and packet-data state, and whether traffic is
+      reaching the internet at all.
+    </p>
+    <p>
+      Every tool runs unprivileged — no raw sockets and no elevated
+      capabilities are required.
+    </p>
+    <p>Included tools:</p>
+    <ul>
+      <li>Interface overview with IPv4/IPv6 addressing, gateways and DNS</li>
+      <li>Public address, NAT64 prefix discovery and captive portal detection</li>
+      <li>WiFi scan grouped by network, with per-band channel and vendor</li>
+      <li>Cellular modem, SIM, IMS and packet-data context detail</li>
+      <li>DNS lookups across A/AAAA, MX, TXT, NS, CNAME, SOA and PTR</li>
+      <li>Ping, traceroute, TCP port scan and LAN host discovery</li>
+      <li>HTTP speed test</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">net.antisocialparadise.NetAnalyzer.desktop</launchable>
+
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
+
+  <keywords>
+    <keyword>network</keyword>
+    <keyword>diagnostics</keyword>
+    <keyword>wifi</keyword>
+    <keyword>cellular</keyword>
+    <keyword>dns</keyword>
+    <keyword>ping</keyword>
+    <keyword>traceroute</keyword>
+  </keywords>
+
+  <!-- Built for phone screens first, and usable on the desktop at any
+       width; the UI is a single adaptive view stack throughout. -->
+  <recommends>
+    <control>touch</control>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+
+  <developer id="net.antisocialparadise">
+    <name>Jeff Clemmons</name>
+  </developer>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.1.0" date="2026-07-23">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

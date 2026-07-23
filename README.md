@@ -47,8 +47,16 @@ CLAT translator is up, and a captive-portal check. Together these separate
 "IPv4 is gone", "DNS is lying", "a portal is intercepting" and "genuinely
 offline", which otherwise all look identical.
 
-Packaged as a `.deb` and running on FLX1s hardware. The app icon is still a
-generic placeholder.
+**DNS record types (done):** the Diagnostics DNS tool queries A/AAAA, MX,
+TXT, NS, CNAME, SOA and PTR rather than addresses alone. A name that exists
+but has no records of the requested type reports as an empty result, not an
+error — that's the answer to the question, not a failure.
+
+Packaged as a `.deb` and running on FLX1s hardware, with a `.desktop` entry
+and AppStream metainfo in `data/`. The app icon is still a generic
+placeholder, and the metainfo has no `<url type="homepage"/>` because the
+repository has no public home yet — that's the one outstanding
+`appstreamcli validate` warning.
 
 Not yet done: radio signal metrics (RSRP/RSRQ/SINR) and serving cell ID/TAC.
 oFono's `NetworkMonitor` and `org.nemomobile.ofono.CellInfo` both return

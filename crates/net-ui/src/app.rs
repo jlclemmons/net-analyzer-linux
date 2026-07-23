@@ -4,7 +4,7 @@ use relm4::gtk::glib;
 use relm4::prelude::*;
 
 use net_core::cellular::{CellularInfo, Context as CellularContext, ContextSettings};
-use net_core::dns::DnsLookup;
+use net_core::dns::{RecordLookup, RecordType};
 use net_core::iface::Interface;
 use net_core::internet::{InternetStatus, PortalStatus};
 use net_core::lan::Host as LanHost;
@@ -405,7 +405,8 @@ pub struct AppModel {
     ip_version: IpVersion,
     diag_query: String,
     diag_running: bool,
-    dns_result: Option<Result<DnsLookup, String>>,
+    dns_record_type: RecordType,
+    dns_result: Option<Result<RecordLookup, String>>,
     ping_result: Option<Result<PingResult, String>>,
     traceroute_result: Option<Result<Vec<Hop>, String>>,
     portscan_result: Option<Result<Vec<PortResult>, String>>,
@@ -426,6 +427,7 @@ pub enum AppMsg {
     RunDiag,
     RunSpeedTest,
     RevealIdentifiers(bool),
+    DnsRecordTypeChanged(u32),
 }
 
 #[derive(Debug)]
@@ -436,7 +438,7 @@ pub enum AppCmd {
     /// Boxed: `CellularInfo` is by far the largest payload here, and an
     /// unboxed copy would inflate every other variant of this enum with it.
     CellularLoaded(Result<Box<CellularInfo>, String>),
-    DnsLoaded(Result<DnsLookup, String>),
+    DnsLoaded(Result<RecordLookup, String>),
     PingLoaded(Result<PingResult, String>),
     TracerouteLoaded(Result<Vec<Hop>, String>),
     PortScanLoaded(Result<Vec<PortResult>, String>),
@@ -601,6 +603,15 @@ impl AppModel {
         body.set_selectable(true);
         container.append(&body);
         container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    }
+
+    /// Placeholder for the query field. DNS delegates to the record type,
+    /// since PTR wants an address where every other type wants a name.
+    fn diag_placeholder(&self) -> &'static str {
+        match self.diag_tool {
+            DiagTool::Dns => self.dns_record_type.placeholder(),
+            other => other.placeholder(),
+        }
     }
 
     /// Name of the 464XLAT translator interface, if one is up.
@@ -948,15 +959,15 @@ impl AppModel {
         match self.diag_tool {
             DiagTool::Dns => match &self.dns_result {
                 None => String::new(),
+                Some(Ok(r)) if r.records.is_empty() => {
+                    format!("{} has no {} records.", r.query, r.record_type.label())
+                }
                 Some(Ok(r)) => format!(
-                    "{} resolved in {:.0} ms:\n{}",
+                    "{} {} in {:.0} ms:\n{}",
                     r.query,
+                    r.record_type.label(),
                     r.elapsed.as_secs_f64() * 1000.0,
-                    r.addresses
-                        .iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    r.records.join("\n")
                 ),
                 Some(Err(e)) => format!("Lookup failed: {e}"),
             },
@@ -1156,13 +1167,26 @@ impl Component for AppModel {
                                 },
                             },
 
+                            gtk::DropDown {
+                                // Only meaningful for DNS; every other tool
+                                // has nothing to say about record types.
+                                #[watch] set_visible: model.diag_tool == DiagTool::Dns,
+                                set_model: Some(&gtk::StringList::new(
+                                    &RecordType::ALL.map(|r| r.label()),
+                                )),
+                                set_selected: 0,
+                                connect_selected_notify[sender] => move |dropdown| {
+                                    sender.input(AppMsg::DnsRecordTypeChanged(dropdown.selected()));
+                                },
+                            },
+
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 8,
 
                                 gtk::Entry {
                                     set_hexpand: true,
-                                    #[watch] set_placeholder_text: Some(model.diag_tool.placeholder()),
+                                    #[watch] set_placeholder_text: Some(model.diag_placeholder()),
                                     connect_changed[sender] => move |entry| {
                                         sender.input(AppMsg::DiagQueryChanged(entry.text().to_string()));
                                     },
@@ -1274,6 +1298,7 @@ impl Component for AppModel {
             ip_version: IpVersion::V4,
             diag_query: String::new(),
             diag_running: false,
+            dns_record_type: RecordType::default(),
             dns_result: None,
             ping_result: None,
             traceroute_result: None,
@@ -1348,6 +1373,13 @@ impl Component for AppModel {
             AppMsg::RevealIdentifiers(reveal) => {
                 self.reveal_identifiers = reveal;
             }
+            AppMsg::DnsRecordTypeChanged(index) => {
+                let record_type = RecordType::from_index(index);
+                if record_type != self.dns_record_type {
+                    self.dns_record_type = record_type;
+                    self.dns_result = None;
+                }
+            }
             AppMsg::DiagToolChanged(index) => {
                 let tool = DiagTool::from_index(index);
                 if tool != self.diag_tool {
@@ -1384,9 +1416,10 @@ impl Component for AppModel {
                 match self.diag_tool {
                     DiagTool::Dns => {
                         self.dns_result = None;
+                        let record_type = self.dns_record_type;
                         sender.oneshot_command(async move {
                             AppCmd::DnsLoaded(
-                                net_core::dns::lookup(&query, family)
+                                net_core::dns::lookup_type(&query, record_type, family)
                                     .await
                                     .map_err(|e| e.to_string()),
                             )
