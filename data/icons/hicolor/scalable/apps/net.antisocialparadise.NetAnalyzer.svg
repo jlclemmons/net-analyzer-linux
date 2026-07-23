@@ -1,0 +1,31 @@
+<svg width="128" height="128" viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1a5fb4"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+
+  <!-- The signal fan carries the icon: it stays legible at 32px and under,
+       where any finer detail has already dissolved. -->
+  <g fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round">
+    <path d="M 47.5 79.5 A 23 23 0 0 1 80.5 79.5"/>
+    <path d="M 34.8 66.8 A 41 41 0 0 1 93.2 66.8"/>
+    <path d="M 22.1 54.1 A 59 59 0 0 1 105.9 54.1"/>
+  </g>
+  <circle cx="64" cy="95" r="7.5" fill="#ffffff"/>
+
+  <!-- Magnifier emblem: the "analyzer" half. Drawn twice, the first pass in
+       the background colour, so it reads as sitting above the fan without
+       needing the shapes to avoid each other. -->
+  <g fill="none" stroke="#1a5fb4" stroke-width="16" stroke-linecap="round">
+    <circle cx="94" cy="91" r="14"/>
+    <path d="M 104 101 L 110 107"/>
+  </g>
+  <g fill="none" stroke="#ffffff" stroke-width="7.5" stroke-linecap="round">
+    <circle cx="94" cy="91" r="14"/>
+    <path d="M 104 101 L 110 107"/>
+  </g>
+</svg>

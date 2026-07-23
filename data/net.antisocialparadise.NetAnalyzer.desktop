@@ -3,6 +3,6 @@ Type=Application
 Name=Net Analyzer
 Comment=Adaptive network diagnostics for GNOME and Phosh
 Exec=net-analyzer
-Icon=network-workgroup
+Icon=net.antisocialparadise.NetAnalyzer
 Terminal=false
 Categories=Network;Utility;
