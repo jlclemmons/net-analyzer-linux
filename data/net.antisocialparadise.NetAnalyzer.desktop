@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Net Analyzer
+Comment=Adaptive network diagnostics for GNOME and Phosh
+Exec=net-analyzer
+Icon=network-workgroup
+Terminal=false
+Categories=Network;Utility;

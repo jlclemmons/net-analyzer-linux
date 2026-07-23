@@ -20,7 +20,16 @@ pub async fn traceroute(target: &str, max_hops: u8, family: IpVersion) -> anyhow
         IpVersion::V6 => "-6",
     };
     let output = tokio::process::Command::new("traceroute")
-        .args([family_flag, "-m", &max_hops.to_string(), "-w", "1", "-q", "3", target])
+        .args([
+            family_flag,
+            "-m",
+            &max_hops.to_string(),
+            "-w",
+            "1",
+            "-q",
+            "3",
+            target,
+        ])
         .output()
         .await
         .map_err(|e| anyhow::anyhow!("failed to launch traceroute: {e}"))?;
@@ -57,10 +66,13 @@ fn parse_hop_line(line: &str) -> Option<Hop> {
             }
             i += 2;
         } else {
-            let mut name = tok.to_string();
+            // A hop is either a bare address or `hostname (address)`; both
+            // halves go through canonicalisation so the address form matches
+            // the rest of the app. Hostnames pass through untouched.
+            let mut name = crate::canonical_ip(tok);
             if rest.get(i + 1).is_some_and(|t| t.starts_with('(')) {
-                name.push(' ');
-                name.push_str(rest[i + 1]);
+                let bracketed = rest[i + 1].trim_matches(['(', ')']);
+                name.push_str(&format!(" ({})", crate::canonical_ip(bracketed)));
                 i += 2;
             } else {
                 i += 1;
@@ -71,9 +83,5 @@ fn parse_hop_line(line: &str) -> Option<Hop> {
         }
     }
 
-    Some(Hop {
-        number,
-        host,
-        rtts,
-    })
+    Some(Hop { number, host, rtts })
 }

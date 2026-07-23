@@ -3,9 +3,10 @@ use relm4::gtk;
 use relm4::gtk::glib;
 use relm4::prelude::*;
 
-use net_core::cellular::CellularInfo;
+use net_core::cellular::{CellularInfo, Context as CellularContext, ContextSettings};
 use net_core::dns::DnsLookup;
 use net_core::iface::Interface;
+use net_core::lan::Host as LanHost;
 use net_core::ping::PingResult;
 use net_core::portscan::PortResult;
 use net_core::traceroute::Hop;
@@ -25,14 +26,16 @@ enum DiagTool {
     Ping,
     Traceroute,
     PortScan,
+    LanScan,
 }
 
 impl DiagTool {
-    const ALL: [DiagTool; 4] = [
+    const ALL: [DiagTool; 5] = [
         DiagTool::Dns,
         DiagTool::Ping,
         DiagTool::Traceroute,
         DiagTool::PortScan,
+        DiagTool::LanScan,
     ];
 
     fn from_index(index: u32) -> Self {
@@ -48,15 +51,25 @@ impl DiagTool {
             DiagTool::Ping => "Ping",
             DiagTool::Traceroute => "Trace",
             DiagTool::PortScan => "Scan",
+            DiagTool::LanScan => "Scan",
         }
     }
 
-    /// Only traceroute's hop table needs fixed-width alignment; forcing it
-    /// on every tool's output made the result box's font feel inconsistent
-    /// with the rest of the app.
+    /// LAN scan's subnet is optional (blank means auto-detect), unlike
+    /// every other tool here which needs an actual target typed in.
+    fn placeholder(&self) -> &'static str {
+        match self {
+            DiagTool::LanScan => "Subnet (optional, e.g. 192.168.1.0/24)",
+            _ => "Host or IP",
+        }
+    }
+
+    /// Traceroute's hop table and LAN scan's host table both need
+    /// fixed-width alignment; forcing it on every tool's output made the
+    /// result box's font feel inconsistent with the rest of the app.
     fn css_classes(&self) -> &'static [&'static str] {
         match self {
-            DiagTool::Traceroute => &["monospace"],
+            DiagTool::Traceroute | DiagTool::LanScan => &["monospace"],
             _ => &[],
         }
     }
@@ -77,6 +90,233 @@ fn status_label(text: &str) -> gtk::Label {
     label
 }
 
+/// Builds an "IPv4"/"IPv6" sub-block for one interface — `None` if that
+/// family has no addresses at all, since a heading with nothing under it is
+/// just noise. Gateway/DNS are shown even when absent ("none"), since for a
+/// family that *does* have an address, a missing gateway or DNS is itself
+/// useful diagnostic information, not clutter.
+fn family_section(heading: &str, info: &net_core::iface::IpFamilyInfo) -> Option<gtk::Box> {
+    if info.addresses.is_empty() {
+        return None;
+    }
+
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 2);
+
+    let heading_label = gtk::Label::new(Some(heading));
+    heading_label.set_halign(gtk::Align::Start);
+    heading_label.add_css_class("heading");
+    section.append(&heading_label);
+
+    let mut lines: Vec<String> = info
+        .addresses
+        .iter()
+        .map(|a| match &a.netmask {
+            Some(mask) => format!("{}/{} ({mask})", a.address, a.prefix),
+            None => format!("{}/{}", a.address, a.prefix),
+        })
+        .collect();
+    lines.push(format!(
+        "Gateway: {}",
+        info.gateway.as_deref().unwrap_or("none")
+    ));
+    lines.push(format!(
+        "DNS: {}",
+        if info.dns.is_empty() {
+            "none".to_string()
+        } else {
+            info.dns.join(", ")
+        }
+    ));
+
+    section.append(&status_label(&lines.join("\n")));
+    Some(section)
+}
+
+/// A titled block of `key: value` lines — the shape every cellular section
+/// takes. Returns `None` when there's nothing to say, so callers can chain
+/// sections without each one guarding itself.
+fn info_section(heading: &str, lines: Vec<String>) -> Option<gtk::Box> {
+    if lines.is_empty() {
+        return None;
+    }
+
+    let section = gtk::Box::new(gtk::Orientation::Vertical, 2);
+
+    let heading_label = gtk::Label::new(Some(heading));
+    heading_label.set_halign(gtk::Align::Start);
+    heading_label.add_css_class("heading");
+    section.append(&heading_label);
+
+    let body = status_label(&lines.join("\n"));
+    body.set_selectable(true);
+    section.append(&body);
+
+    Some(section)
+}
+
+/// Hides all but the last four characters of a subscriber identifier. The
+/// tail is left visible because that's the part that's actually useful for
+/// "is this the right SIM/handset?" without disclosing the whole number.
+fn mask_identifier(value: &str, reveal: bool) -> String {
+    if reveal {
+        return value.to_string();
+    }
+    let count = value.chars().count();
+    let hidden = count.saturating_sub(4);
+    let tail: String = value.chars().skip(hidden).collect();
+    format!("{}{tail}", "•".repeat(hidden))
+}
+
+/// Expands oFono's lowercase technology tokens into the names people
+/// recognise. Unknown values are passed through uppercased rather than
+/// dropped — a new radio technology should still show up, just unpolished.
+fn technology_name(tech: &str) -> String {
+    match tech {
+        "nr" => "5G NR".into(),
+        "lte" => "LTE (4G)".into(),
+        "umts" => "UMTS (3G)".into(),
+        "hspa" => "HSPA (3G)".into(),
+        "hsdpa" => "HSDPA (3G)".into(),
+        "hsupa" => "HSUPA (3G)".into(),
+        "edge" => "EDGE (2G)".into(),
+        "gsm" => "GSM (2G)".into(),
+        "" => "unknown".into(),
+        other => other.to_uppercase(),
+    }
+}
+
+/// Renders a network-supplied timestamp in the network's own timezone, which
+/// is the point of showing it at all: a mismatch against the system clock is
+/// what you're looking for.
+fn format_network_time(utc: i64, offset_secs: Option<i32>) -> Option<String> {
+    let datetime = glib::DateTime::from_unix_utc(utc).ok()?;
+    let offset = offset_secs.unwrap_or(0);
+    let zone = glib::TimeZone::from_offset(offset);
+    let local = datetime.to_timezone(&zone).ok()?;
+    let stamp = local.format("%Y-%m-%d %H:%M:%S").ok()?;
+
+    let sign = if offset < 0 { '-' } else { '+' };
+    let abs = offset.unsigned_abs();
+    Some(format!(
+        "{stamp} (UTC{sign}{:02}:{:02})",
+        abs / 3600,
+        (abs % 3600) / 60
+    ))
+}
+
+/// Coarse "how long ago" for the last NITZ update. Deliberately vague above
+/// the minute mark — the useful signal is "minutes vs. hours vs. days", not a
+/// precise duration.
+fn format_age(secs: i64) -> String {
+    match secs {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86_400),
+    }
+}
+
+/// Compares the system clock against the network's, which is the reason to
+/// show network time at all. Anything under a couple of seconds is reported
+/// as in sync — NITZ has no better resolution than that.
+fn format_drift(network_utc: i64) -> String {
+    let drift = glib::DateTime::now_utc()
+        .map(|now| network_utc - now.to_unix())
+        .unwrap_or(0);
+    match drift {
+        d if d.abs() <= 2 => "in sync with network".into(),
+        d if d > 0 => format!("{} behind network", format_duration(d)),
+        d => format!("{} ahead of network", format_duration(-d)),
+    }
+}
+
+fn format_duration(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+/// One packet-data context: the APN as configured, plus the addressing the
+/// network actually handed out if it's up. Inactive contexts are still worth
+/// showing — "the MMS APN exists but never activates" is a real diagnosis.
+fn context_section(context: &CellularContext) -> Option<gtk::Box> {
+    let heading = if context.name.is_empty() {
+        format!("APN ({})", context.kind)
+    } else {
+        format!("{} ({})", context.name, context.kind)
+    };
+
+    let mut lines = vec![
+        format!(
+            "APN: {}",
+            if context.apn.is_empty() {
+                "none"
+            } else {
+                &context.apn
+            }
+        ),
+        format!("Active: {}", yes_no(context.active)),
+        format!("Protocol: {}", context.protocol),
+    ];
+    if let Some(auth) = &context.auth_method {
+        lines.push(format!("Authentication: {auth}"));
+    }
+    if let Some(username) = &context.username {
+        lines.push(format!("Username: {username}"));
+    }
+    if let Some(center) = &context.message_center {
+        lines.push(format!("MMSC: {center}"));
+    }
+    if let Some(proxy) = &context.message_proxy {
+        lines.push(format!("MMS proxy: {proxy}"));
+    }
+    lines.extend(context_settings_lines("IPv4", context.ipv4.as_ref()));
+    lines.extend(context_settings_lines("IPv6", context.ipv6.as_ref()));
+
+    info_section(&heading, lines)
+}
+
+fn context_settings_lines(family: &str, settings: Option<&ContextSettings>) -> Vec<String> {
+    let Some(settings) = settings else {
+        return Vec::new();
+    };
+
+    let mut lines = Vec::new();
+    if let Some(interface) = &settings.interface {
+        lines.push(format!("Interface: {interface}"));
+    }
+    if let Some(address) = &settings.address {
+        lines.push(match settings.prefix_length {
+            Some(prefix) => format!("{family}: {address}/{prefix}"),
+            None => match &settings.netmask {
+                Some(mask) => format!("{family}: {address} ({mask})"),
+                None => format!("{family}: {address}"),
+            },
+        });
+    }
+    if let Some(method) = &settings.method {
+        lines.push(format!("{family} method: {method}"));
+    }
+    if let Some(gateway) = &settings.gateway {
+        lines.push(format!("{family} gateway: {gateway}"));
+    }
+    if !settings.dns.is_empty() {
+        lines.push(format!("{family} DNS: {}", settings.dns.join(", ")));
+    }
+    lines
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -95,9 +335,17 @@ fn format_bytes(bytes: u64) -> String {
 #[derive(Debug, Clone)]
 enum SpeedState {
     Idle,
-    Downloading { mbps: f64 },
-    Uploading { download_mbps: f64, mbps: f64 },
-    Done { download_mbps: f64, upload_mbps: f64 },
+    Downloading {
+        mbps: f64,
+    },
+    Uploading {
+        download_mbps: f64,
+        mbps: f64,
+    },
+    Done {
+        download_mbps: f64,
+        upload_mbps: f64,
+    },
     Failed(String),
 }
 
@@ -149,7 +397,12 @@ pub struct AppModel {
     ping_result: Option<Result<PingResult, String>>,
     traceroute_result: Option<Result<Vec<Hop>, String>>,
     portscan_result: Option<Result<Vec<PortResult>, String>>,
+    lan_result: Option<Result<Vec<LanHost>, String>>,
     speed_state: SpeedState,
+    /// Whether IMEI/ICCID/IMSI/own number are shown in full. Off by default:
+    /// these are subscriber-identifying, and this is a page people screenshot
+    /// when asking for help.
+    reveal_identifiers: bool,
 }
 
 #[derive(Debug)]
@@ -160,17 +413,21 @@ pub enum AppMsg {
     DiagQueryChanged(String),
     RunDiag,
     RunSpeedTest,
+    RevealIdentifiers(bool),
 }
 
 #[derive(Debug)]
 pub enum AppCmd {
     IfacesLoaded(Result<Vec<Interface>, String>),
     WifiLoaded(Result<WifiInfo, String>),
-    CellularLoaded(Result<CellularInfo, String>),
+    /// Boxed: `CellularInfo` is by far the largest payload here, and an
+    /// unboxed copy would inflate every other variant of this enum with it.
+    CellularLoaded(Result<Box<CellularInfo>, String>),
     DnsLoaded(Result<DnsLookup, String>),
     PingLoaded(Result<PingResult, String>),
     TracerouteLoaded(Result<Vec<Hop>, String>),
     PortScanLoaded(Result<Vec<PortResult>, String>),
+    LanScanLoaded(Result<Vec<LanHost>, String>),
     SpeedDownloadProgress(f64),
     SpeedDownloadDone(f64),
     SpeedUploadProgress(f64),
@@ -179,40 +436,74 @@ pub enum AppCmd {
 }
 
 impl AppModel {
-    fn overview_text(&self) -> String {
+    /// Rebuilds the interface list imperatively for the same reason WiFi
+    /// does: variable-length per-interface detail (a differing number of
+    /// IPv4/IPv6 addresses each) with real separators between interfaces,
+    /// not a fit for a single `#[watch]` label.
+    fn rebuild_overview_list(&self, container: &gtk::Box) {
+        while let Some(child) = container.first_child() {
+            container.remove(&child);
+        }
+
         match &self.interfaces {
-            Loading::Loading => "Loading interfaces…".into(),
-            Loading::Failed(e) => format!("Failed to list interfaces: {e}"),
-            Loading::Loaded(ifaces) if ifaces.is_empty() => "No interfaces found.".into(),
-            Loading::Loaded(ifaces) => ifaces
-                .iter()
-                .map(|i| {
-                    let kind = if i.is_wireless { "WiFi" } else { "Ethernet" };
-                    let addrs = if i.addresses.is_empty() {
-                        "none".to_string()
-                    } else {
-                        i.addresses.join(", ")
+            Loading::Loading => {
+                container.append(&status_label("Loading interfaces…"));
+            }
+            Loading::Failed(e) => {
+                container.append(&status_label(&format!("Failed to list interfaces: {e}")));
+            }
+            Loading::Loaded(ifaces) if ifaces.is_empty() => {
+                container.append(&status_label("No interfaces found."));
+            }
+            Loading::Loaded(ifaces) => {
+                for (i, iface) in ifaces.iter().enumerate() {
+                    if i > 0 {
+                        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                    }
+
+                    let block = gtk::Box::new(gtk::Orientation::Vertical, 6);
+
+                    let kind = match iface.kind {
+                        net_core::iface::InterfaceKind::Wifi => "WiFi",
+                        net_core::iface::InterfaceKind::Cellular => "Cellular",
+                        net_core::iface::InterfaceKind::Clat => "CLAT",
+                        net_core::iface::InterfaceKind::Vpn => "VPN",
+                        net_core::iface::InterfaceKind::Wired => "Ethernet",
                     };
+                    let title = gtk::Label::new(None);
+                    title.set_markup(&format!("<b>{}</b> — {kind}", escape(&iface.name)));
+                    title.set_halign(gtk::Align::Start);
+                    title.set_wrap(true);
+                    block.append(&title);
 
-                    let mut lines = vec![
-                        format!("<b>{}</b> — {kind}", escape(&i.name)),
-                        format!("State: {}", i.operstate),
-                        format!("MAC: {}", i.mac.as_deref().unwrap_or("none")),
-                        format!("IP: {addrs}"),
+                    let mut basics = vec![
+                        format!("State: {}", iface.operstate),
+                        format!("MAC: {}", iface.mac.as_deref().unwrap_or("none")),
                     ];
-                    if let Some(mtu) = i.mtu {
-                        lines.push(format!("MTU: {mtu}"));
+                    if let Some(mtu) = iface.mtu {
+                        basics.push(format!("MTU: {mtu}"));
                     }
-                    if let Some(speed) = i.speed_mbps {
-                        lines.push(format!("Link speed: {speed} Mbps"));
+                    if let Some(speed) = iface.speed_mbps {
+                        basics.push(format!("Link speed: {speed} Mbps"));
                     }
-                    lines.push(format!("Received: {}", format_bytes(i.rx_bytes)));
-                    lines.push(format!("Sent: {}", format_bytes(i.tx_bytes)));
+                    block.append(&status_label(&basics.join("\n")));
 
-                    lines.join("\n")
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n"),
+                    if let Some(section) = family_section("IPv4", &iface.ipv4) {
+                        block.append(&section);
+                    }
+                    if let Some(section) = family_section("IPv6", &iface.ipv6) {
+                        block.append(&section);
+                    }
+
+                    block.append(&status_label(&format!(
+                        "Received: {}\nSent: {}",
+                        format_bytes(iface.rx_bytes),
+                        format_bytes(iface.tx_bytes)
+                    )));
+
+                    container.append(&block);
+                }
+            }
         }
     }
 
@@ -316,20 +607,223 @@ impl AppModel {
         }
     }
 
-    fn cellular_text(&self) -> String {
-        match &self.cellular {
-            Loading::Loading => "Querying modem…".into(),
-            Loading::Failed(e) => format!("Cellular unavailable: {e}"),
-            Loading::Loaded(info) => {
-                let modem = info.modem.as_deref().unwrap_or("No modem found");
-                match &info.network {
-                    Some(net) => format!(
-                        "Modem: {}\nOperator: {}\nStatus: {}\nTechnology: {}\nSignal: {}%",
-                        modem, net.operator, net.status, net.technology, net.strength
-                    ),
-                    None => format!("Modem: {modem}\nNo network registration info."),
+    /// Rebuilds the Cellular page imperatively, for the same reason Overview
+    /// and WiFi do: the number of sections depends on which oFono interfaces
+    /// the modem exposes, and the packet-data contexts are a variable-length
+    /// list on top of that.
+    fn rebuild_cellular_list(&self, container: &gtk::Box, sender: &ComponentSender<Self>) {
+        while let Some(child) = container.first_child() {
+            container.remove(&child);
+        }
+
+        let info = match &self.cellular {
+            Loading::Loading => {
+                container.append(&status_label("Querying modem…"));
+                return;
+            }
+            Loading::Failed(e) => {
+                container.append(&status_label(&format!("Cellular unavailable: {e}")));
+                return;
+            }
+            Loading::Loaded(info) => info,
+        };
+
+        let Some(modem) = &info.modem else {
+            container.append(&status_label("No cellular modem detected."));
+            return;
+        };
+
+        let reveal = self.reveal_identifiers;
+        let mut sections: Vec<gtk::Box> = Vec::new();
+
+        let title = gtk::Label::new(None);
+        title.set_markup(&format!(
+            "<b>{}</b>",
+            escape(modem.display_name().unwrap_or("Cellular modem"))
+        ));
+        title.set_halign(gtk::Align::Start);
+        title.set_wrap(true);
+        container.append(&title);
+
+        // Modem.
+        let mut lines = Vec::new();
+        if let Some(manufacturer) = &modem.manufacturer {
+            lines.push(format!("Manufacturer: {manufacturer}"));
+        }
+        if let Some(model) = &modem.model {
+            lines.push(format!("Model: {model}"));
+        }
+        if let Some(revision) = &modem.revision {
+            lines.push(format!("Firmware: {revision}"));
+        }
+        if let Some(version) = &modem.software_version {
+            lines.push(format!("Software version: {version}"));
+        }
+        if let Some(serial) = &modem.serial {
+            lines.push(format!("IMEI: {}", mask_identifier(serial, reveal)));
+        }
+        lines.push(format!(
+            "Power: {}",
+            match (modem.powered, modem.online) {
+                (true, true) => "online",
+                (true, false) => "powered, offline (airplane mode)",
+                (false, _) => "off",
+            }
+        ));
+        sections.extend(info_section("Modem", lines));
+
+        // Network registration.
+        if let Some(net) = &info.network {
+            let mut lines = vec![
+                format!("Status: {}", net.status),
+                format!(
+                    "Operator: {}",
+                    if net.operator.is_empty() {
+                        "unknown"
+                    } else {
+                        &net.operator
+                    }
+                ),
+            ];
+            if let (Some(mcc), Some(mnc)) = (&net.mcc, &net.mnc) {
+                lines.push(format!("Network PLMN: {mcc}-{mnc}"));
+            }
+            lines.push(format!("Technology: {}", technology_name(&net.technology)));
+            lines.push(format!("Signal: {}%", net.strength));
+            if let Some(mode) = &net.mode {
+                lines.push(format!("Registration: {mode}"));
+            }
+            // Derived rather than taken from `Status`: an MVNO registers on a
+            // partner network and still reports "registered", so the PLMN
+            // comparison is the only thing that reveals whose towers we're on.
+            if let Some(roaming) = info.is_roaming() {
+                lines.push(format!("Roaming: {}", yes_no(roaming)));
+            }
+            if let Some(time) = &info.network_time {
+                // The network's clock as of *now*, not the raw NITZ stamp:
+                // operators push those hours apart, so the stamp on its own is
+                // routinely a day stale and reads as a bug.
+                if let Some(current) = time.current_utc() {
+                    if let Some(formatted) = format_network_time(current, time.timezone) {
+                        lines.push(format!("Network time: {formatted}"));
+                    }
+                    lines.push(format!("System clock: {}", format_drift(current)));
+                }
+                if let Some(age) = time.age_secs {
+                    lines.push(format!("Last update: {}", format_age(age)));
                 }
             }
+            sections.extend(info_section("Network", lines));
+        }
+
+        // SIM.
+        if let Some(sim) = &info.sim {
+            let mut lines = vec![format!("Present: {}", yes_no(sim.present))];
+            if sim.present {
+                if let (Some(mcc), Some(mnc)) = (&sim.mcc, &sim.mnc) {
+                    lines.push(format!("Home PLMN: {mcc}-{mnc}"));
+                }
+                for number in &sim.numbers {
+                    lines.push(format!("Number: {}", mask_identifier(number, reveal)));
+                }
+                if let Some(iccid) = &sim.iccid {
+                    lines.push(format!("ICCID: {}", mask_identifier(iccid, reveal)));
+                }
+                if let Some(imsi) = &sim.imsi {
+                    lines.push(format!("IMSI: {}", mask_identifier(imsi, reveal)));
+                }
+                if let Some(pin) = &sim.pin_required {
+                    lines.push(format!(
+                        "PIN required: {}",
+                        if pin == "none" { "no" } else { pin }
+                    ));
+                }
+                if !sim.locked_pins.is_empty() {
+                    lines.push(format!("Locked: {}", sim.locked_pins.join(", ")));
+                }
+                if let (Some(active), Some(count)) = (sim.active_card_slot, sim.card_slot_count) {
+                    if count > 1 {
+                        lines.push(format!("Card slot: {active} of {count}"));
+                    }
+                }
+            }
+            sections.extend(info_section("SIM", lines));
+        }
+
+        // IMS — the thing you actually want to know when calls or texts have
+        // stopped working on an LTE/NR-only network.
+        if let Some(ims) = &info.ims {
+            let mut lines = vec![format!("Registered: {}", yes_no(ims.registered))];
+            if let Some(registration) = &ims.registration {
+                lines.push(format!("Registration: {registration}"));
+            }
+            lines.push(format!("VoLTE / VoNR: {}", yes_no(ims.voice_capable)));
+            lines.push(format!("SMS over IMS: {}", yes_no(ims.sms_capable)));
+            sections.extend(info_section("IMS", lines));
+        }
+
+        // Radio access.
+        if let Some(radio) = &info.radio {
+            let mut lines = Vec::new();
+            if let Some(preference) = &radio.preference {
+                lines.push(format!("Preferred: {}", technology_name(preference)));
+            }
+            if !radio.available.is_empty() {
+                lines.push(format!(
+                    "Available: {}",
+                    radio
+                        .available
+                        .iter()
+                        .map(|t| technology_name(t))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            sections.extend(info_section("Radio access", lines));
+        }
+
+        // Packet data.
+        if let Some(conn) = &info.connection {
+            let lines = vec![
+                format!("Attached: {}", yes_no(conn.attached)),
+                format!("Data enabled: {}", yes_no(conn.powered)),
+                format!("Roaming allowed: {}", yes_no(conn.roaming_allowed)),
+                format!("Suspended: {}", yes_no(conn.suspended)),
+            ];
+            sections.extend(info_section("Packet data", lines));
+        }
+
+        for context in &info.contexts {
+            sections.extend(context_section(context));
+        }
+
+        // A separator before every section, including the first: the modem
+        // name above acts as the page header, not as part of section one.
+        for section in sections {
+            container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            container.append(&section);
+        }
+
+        // Only offer the reveal toggle when there's something masked behind
+        // it, so a modem with no SIM doesn't grow a pointless control.
+        if info.modem.as_ref().is_some_and(|m| m.serial.is_some())
+            || info
+                .sim
+                .as_ref()
+                .is_some_and(|s| s.iccid.is_some() || s.imsi.is_some() || !s.numbers.is_empty())
+        {
+            let toggle = gtk::ToggleButton::with_label(if reveal {
+                "Hide identifiers"
+            } else {
+                "Show identifiers"
+            });
+            toggle.set_halign(gtk::Align::Start);
+            toggle.set_active(reveal);
+            let sender = sender.clone();
+            toggle.connect_toggled(move |button| {
+                sender.input(AppMsg::RevealIdentifiers(button.is_active()));
+            });
+            container.append(&toggle);
         }
     }
 
@@ -340,6 +834,7 @@ impl AppModel {
                 DiagTool::Ping => "Pinging…".into(),
                 DiagTool::Traceroute => "Tracing route…".into(),
                 DiagTool::PortScan => "Scanning common ports…".into(),
+                DiagTool::LanScan => "Scanning the local network…".into(),
             };
         }
 
@@ -363,8 +858,7 @@ impl AppModel {
                 Some(Err(e)) => format!("Ping failed: {e}"),
                 Some(Ok(r)) => {
                     let sent = r.replies.len().max(1);
-                    let received =
-                        r.replies.iter().filter(|reply| reply.rtt.is_some()).count();
+                    let received = r.replies.iter().filter(|reply| reply.rtt.is_some()).count();
                     let loss = 100.0 * (sent - received) as f64 / sent as f64;
                     let lines: Vec<String> = r
                         .replies
@@ -421,6 +915,31 @@ impl AppModel {
                     }
                 }
             },
+            DiagTool::LanScan => match &self.lan_result {
+                None => String::new(),
+                Some(Err(e)) => format!("LAN scan failed: {e}"),
+                Some(Ok(hosts)) if hosts.is_empty() => "No hosts found.".to_string(),
+                Some(Ok(hosts)) => hosts
+                    .iter()
+                    .map(|h| {
+                        // Unlike WiFi's per-band BSSIDs, a locally-administered
+                        // MAC here is almost always a phone/laptop's randomized
+                        // privacy address, not a synthesized virtual radio —
+                        // "unknown" is the more honest framing for a host scan.
+                        let vendor = match &h.vendor {
+                            net_core::vendor::Vendor::Known(name) => name.as_str(),
+                            _ => "unknown",
+                        };
+                        let mut lines = vec![h.ip.to_string(), h.mac.clone()];
+                        if let Some(hostname) = &h.hostname {
+                            lines.push(hostname.clone());
+                        }
+                        lines.push(vendor.to_string());
+                        lines.join("\n")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n───────────────\n"),
+            },
         }
     }
 }
@@ -458,14 +977,11 @@ impl Component for AppModel {
                 set_content = &adw::ViewStack {
                     add_titled_with_icon[Some("overview"), "Overview", "network-workgroup-symbolic"] = &gtk::ScrolledWindow {
                         #[wrap(Some)]
-                        set_child = &gtk::Label {
+                        #[name = "overview_list"]
+                        set_child = &gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
                             set_margin_all: 16,
-                            set_valign: gtk::Align::Start,
-                            set_halign: gtk::Align::Start,
-                            set_wrap: true,
-                            set_use_markup: true,
-                            set_selectable: true,
-                            #[watch] set_label: &model.overview_text(),
                         },
                     },
 
@@ -481,13 +997,11 @@ impl Component for AppModel {
 
                     add_titled_with_icon[Some("cellular"), "Cellular", "network-cellular-symbolic"] = &gtk::ScrolledWindow {
                         #[wrap(Some)]
-                        set_child = &gtk::Label {
+                        #[name = "cellular_list"]
+                        set_child = &gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
                             set_margin_all: 16,
-                            set_valign: gtk::Align::Start,
-                            set_halign: gtk::Align::Start,
-                            set_wrap: true,
-                            set_selectable: true,
-                            #[watch] set_label: &model.cellular_text(),
                         },
                     },
 
@@ -498,23 +1012,14 @@ impl Component for AppModel {
                             set_spacing: 8,
                             set_margin_all: 16,
 
-                            gtk::DropDown {
-                                set_model: Some(&gtk::StringList::new(&[
-                                    "DNS lookup", "Ping", "Traceroute", "Port scan",
-                                ])),
-                                set_selected: 0,
-                                connect_selected_notify[sender] => move |dropdown| {
-                                    sender.input(AppMsg::DiagToolChanged(dropdown.selected()));
-                                },
-                            },
-
                             gtk::Box {
                                 add_css_class: "linked",
-                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
 
                                 #[name = "ipv4_toggle"]
                                 gtk::ToggleButton {
                                     set_label: "IPv4",
+                                    set_hexpand: true,
                                     set_active: true,
                                     connect_toggled[sender] => move |btn| {
                                         if btn.is_active() {
@@ -524,6 +1029,7 @@ impl Component for AppModel {
                                 },
                                 gtk::ToggleButton {
                                     set_label: "IPv6",
+                                    set_hexpand: true,
                                     set_group: Some(&ipv4_toggle),
                                     connect_toggled[sender] => move |btn| {
                                         if btn.is_active() {
@@ -533,13 +1039,23 @@ impl Component for AppModel {
                                 },
                             },
 
+                            gtk::DropDown {
+                                set_model: Some(&gtk::StringList::new(&[
+                                    "DNS lookup", "Ping", "Traceroute", "Port scan", "LAN scan",
+                                ])),
+                                set_selected: 0,
+                                connect_selected_notify[sender] => move |dropdown| {
+                                    sender.input(AppMsg::DiagToolChanged(dropdown.selected()));
+                                },
+                            },
+
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 8,
 
                                 gtk::Entry {
                                     set_hexpand: true,
-                                    set_placeholder_text: Some("Host or IP"),
+                                    #[watch] set_placeholder_text: Some(model.diag_tool.placeholder()),
                                     connect_changed[sender] => move |entry| {
                                         sender.input(AppMsg::DiagQueryChanged(entry.text().to_string()));
                                     },
@@ -654,17 +1170,36 @@ impl Component for AppModel {
             ping_result: None,
             traceroute_result: None,
             portscan_result: None,
+            lan_result: None,
             speed_state: SpeedState::Idle,
+            reveal_identifiers: false,
         };
 
         let widgets = view_output!();
         widgets.switcher_bar.set_stack(Some(&widgets.view_stack));
+        model.rebuild_overview_list(&widgets.overview_list);
         model.rebuild_wifi_list(&widgets.wifi_list);
+        model.rebuild_cellular_list(&widgets.cellular_list, &sender);
 
         let _ = root;
         sender.input(AppMsg::Refresh);
 
         ComponentParts { model, widgets }
+    }
+
+    fn update_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        message: Self::Input,
+        sender: ComponentSender<Self>,
+        root: &Self::Root,
+    ) {
+        let touches_cellular = matches!(message, AppMsg::RevealIdentifiers(_) | AppMsg::Refresh);
+        self.update(message, sender.clone(), root);
+        if touches_cellular {
+            self.rebuild_cellular_list(&widgets.cellular_list, &sender);
+        }
+        self.update_view(widgets, sender);
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
@@ -676,7 +1211,9 @@ impl Component for AppModel {
 
                 sender.oneshot_command(async {
                     AppCmd::IfacesLoaded(
-                        net_core::iface::list_interfaces().map_err(|e| e.to_string()),
+                        net_core::iface::list_interfaces()
+                            .await
+                            .map_err(|e| e.to_string()),
                     )
                 });
                 sender.oneshot_command(async {
@@ -684,9 +1221,15 @@ impl Component for AppModel {
                 });
                 sender.oneshot_command(async {
                     AppCmd::CellularLoaded(
-                        net_core::cellular::fetch().await.map_err(|e| e.to_string()),
+                        net_core::cellular::fetch()
+                            .await
+                            .map(Box::new)
+                            .map_err(|e| e.to_string()),
                     )
                 });
+            }
+            AppMsg::RevealIdentifiers(reveal) => {
+                self.reveal_identifiers = reveal;
             }
             AppMsg::DiagToolChanged(index) => {
                 let tool = DiagTool::from_index(index);
@@ -697,6 +1240,7 @@ impl Component for AppModel {
                     self.ping_result = None;
                     self.traceroute_result = None;
                     self.portscan_result = None;
+                    self.lan_result = None;
                 }
             }
             AppMsg::IpVersionChanged(version) => {
@@ -707,6 +1251,7 @@ impl Component for AppModel {
                     self.ping_result = None;
                     self.traceroute_result = None;
                     self.portscan_result = None;
+                    self.lan_result = None;
                 }
             }
             AppMsg::DiagQueryChanged(text) => {
@@ -714,7 +1259,7 @@ impl Component for AppModel {
             }
             AppMsg::RunDiag => {
                 let query = self.diag_query.trim().to_string();
-                if query.is_empty() {
+                if query.is_empty() && self.diag_tool != DiagTool::LanScan {
                     return;
                 }
                 self.diag_running = true;
@@ -766,6 +1311,26 @@ impl Component for AppModel {
                             AppCmd::PortScanLoaded(result.map_err(|e| e.to_string()))
                         });
                     }
+                    DiagTool::LanScan => {
+                        self.lan_result = None;
+                        if family == IpVersion::V6 {
+                            self.diag_running = false;
+                            self.lan_result = Some(Err(
+                                "LAN scan only supports IPv4 — ARP has no IPv6 equivalent \
+                                 (that's NDP, not implemented here)."
+                                    .to_string(),
+                            ));
+                        } else {
+                            let subnet = (!query.is_empty()).then_some(query);
+                            sender.oneshot_command(async move {
+                                AppCmd::LanScanLoaded(
+                                    net_core::lan::scan(subnet.as_deref())
+                                        .await
+                                        .map_err(|e| e.to_string()),
+                                )
+                            });
+                        }
+                    }
                 }
             }
             AppMsg::RunSpeedTest => {
@@ -774,8 +1339,9 @@ impl Component for AppModel {
                 }
                 self.speed_state = SpeedState::Downloading { mbps: 0.0 };
                 sender.command(|out, _shutdown| async move {
-                    let download = net_core::speedtest::download(|mbps| {
-                        out.emit(AppCmd::SpeedDownloadProgress(mbps));
+                    let progress_out = out.clone();
+                    let download = net_core::speedtest::download(move |mbps| {
+                        progress_out.emit(AppCmd::SpeedDownloadProgress(mbps));
                     })
                     .await;
 
@@ -788,8 +1354,9 @@ impl Component for AppModel {
                     };
                     out.emit(AppCmd::SpeedDownloadDone(download_mbps));
 
-                    let upload = net_core::speedtest::upload(|mbps| {
-                        out.emit(AppCmd::SpeedUploadProgress(mbps));
+                    let progress_out = out.clone();
+                    let upload = net_core::speedtest::upload(move |mbps| {
+                        progress_out.emit(AppCmd::SpeedUploadProgress(mbps));
                     })
                     .await;
 
@@ -810,9 +1377,17 @@ impl Component for AppModel {
         root: &Self::Root,
     ) {
         let is_wifi = matches!(message, AppCmd::WifiLoaded(_));
+        let is_ifaces = matches!(message, AppCmd::IfacesLoaded(_));
+        let is_cellular = matches!(message, AppCmd::CellularLoaded(_));
         self.update_cmd(message, sender.clone(), root);
         if is_wifi {
             self.rebuild_wifi_list(&widgets.wifi_list);
+        }
+        if is_ifaces {
+            self.rebuild_overview_list(&widgets.overview_list);
+        }
+        if is_cellular {
+            self.rebuild_cellular_list(&widgets.cellular_list, &sender);
         }
         self.update_view(widgets, sender);
     }
@@ -838,7 +1413,7 @@ impl Component for AppModel {
             }
             AppCmd::CellularLoaded(result) => {
                 self.cellular = match result {
-                    Ok(v) => Loading::Loaded(v),
+                    Ok(v) => Loading::Loaded(*v),
                     Err(e) => Loading::Failed(e),
                 };
             }
@@ -858,6 +1433,10 @@ impl Component for AppModel {
                 self.diag_running = false;
                 self.portscan_result = Some(result);
             }
+            AppCmd::LanScanLoaded(result) => {
+                self.diag_running = false;
+                self.lan_result = Some(result);
+            }
             AppCmd::SpeedDownloadProgress(mbps) => {
                 self.speed_state = SpeedState::Downloading { mbps };
             }
@@ -869,7 +1448,10 @@ impl Component for AppModel {
             }
             AppCmd::SpeedUploadProgress(mbps) => {
                 if let SpeedState::Uploading { download_mbps, .. } = self.speed_state {
-                    self.speed_state = SpeedState::Uploading { download_mbps, mbps };
+                    self.speed_state = SpeedState::Uploading {
+                        download_mbps,
+                        mbps,
+                    };
                 }
             }
             AppCmd::SpeedTestDone(upload_mbps) => {
@@ -884,5 +1466,123 @@ impl Component for AppModel {
                 self.speed_state = SpeedState::Failed(e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_all_but_the_last_four_characters() {
+        // 3GPP TS 23.003's example IMEI, not a real device's.
+        assert_eq!(mask_identifier("490154203237518", false), "•••••••••••7518");
+        assert_eq!(mask_identifier("490154203237518", true), "490154203237518");
+    }
+
+    /// An identifier too short to mask must not leak in full just because
+    /// there aren't four characters to spare.
+    #[test]
+    fn masks_short_identifiers_entirely() {
+        assert_eq!(mask_identifier("123", false), "123");
+        assert_eq!(mask_identifier("", false), "");
+    }
+
+    #[test]
+    fn expands_known_technology_tokens() {
+        assert_eq!(technology_name("nr"), "5G NR");
+        assert_eq!(technology_name("lte"), "LTE (4G)");
+        assert_eq!(technology_name(""), "unknown");
+        assert_eq!(technology_name("nbiot"), "NBIOT");
+    }
+
+    #[test]
+    fn renders_network_time_in_the_networks_own_zone() {
+        // The FLX1s' actual reading: 2026-07-22 21:10:33 UTC, offset UTC-4.
+        assert_eq!(
+            format_network_time(1784754633, Some(-14400)).as_deref(),
+            Some("2026-07-22 17:10:33 (UTC-04:00)")
+        );
+        assert_eq!(
+            format_network_time(1784754633, None).as_deref(),
+            Some("2026-07-22 21:10:33 (UTC+00:00)")
+        );
+    }
+
+    #[test]
+    fn describes_update_age_by_magnitude() {
+        assert_eq!(format_age(0), "just now");
+        assert_eq!(format_age(59), "just now");
+        assert_eq!(format_age(3599), "59 min ago");
+        // The FLX1s' actual reading: last NITZ update 16.2 hours earlier.
+        assert_eq!(format_age(58_490), "16 h ago");
+        assert_eq!(format_age(200_000), "2 d ago");
+    }
+
+    /// The reported NITZ stamp is a snapshot from whenever the network last
+    /// pushed one, so the current network clock is that stamp plus its age.
+    /// Verified against the FLX1s: a 16-hour-old stamp extrapolates to the
+    /// phone's wall clock exactly.
+    #[test]
+    fn extrapolates_current_time_from_a_stale_stamp() {
+        let time = net_core::cellular::NetworkTime {
+            utc: Some(1_784_754_633),
+            timezone: Some(-14400),
+            dst: Some(1),
+            received: Some(2578),
+            age_secs: Some(58_490),
+        };
+        assert_eq!(time.current_utc(), Some(1_784_813_123));
+        assert_eq!(
+            format_network_time(time.current_utc().unwrap(), time.timezone).as_deref(),
+            Some("2026-07-23 09:25:23 (UTC-04:00)")
+        );
+    }
+
+    /// Without a `Received` value there's nothing to extrapolate from, and a
+    /// stale stamp must not be passed off as the current time.
+    #[test]
+    fn declines_to_extrapolate_without_an_age() {
+        let time = net_core::cellular::NetworkTime {
+            utc: Some(1_784_754_633),
+            timezone: Some(-14400),
+            dst: None,
+            received: None,
+            age_secs: None,
+        };
+        assert_eq!(time.current_utc(), None);
+    }
+
+    /// The FLX1s' internet context: an IPv6-only bearer whose IPv4 half has
+    /// an interface and a method but no address. Both halves must render.
+    #[test]
+    fn renders_partially_populated_context_settings() {
+        let v4 = ContextSettings {
+            interface: Some("ccmni1".into()),
+            method: Some("static".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            context_settings_lines("IPv4", Some(&v4)),
+            vec!["Interface: ccmni1", "IPv4 method: static"]
+        );
+
+        let v6 = ContextSettings {
+            interface: Some("ccmni1".into()),
+            address: Some("2001:db8::1".into()),
+            prefix_length: Some(64),
+            dns: vec!["fd00::9".into(), "fd00::10".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            context_settings_lines("IPv6", Some(&v6)),
+            vec![
+                "Interface: ccmni1",
+                "IPv6: 2001:db8::1/64",
+                "IPv6 DNS: fd00::9, fd00::10",
+            ]
+        );
+
+        assert!(context_settings_lines("IPv4", None).is_empty());
     }
 }

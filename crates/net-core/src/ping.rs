@@ -27,9 +27,7 @@ pub async fn ping(target: &str, addr: IpAddr, count: u16) -> anyhow::Result<Ping
     let kind = if addr.is_ipv4() { ICMP::V4 } else { ICMP::V6 };
     let config = Config::builder().kind(kind).build();
     let client = Client::new(&config)?;
-    let mut pinger = client
-        .pinger(addr, PingIdentifier(rand::random()))
-        .await;
+    let mut pinger = client.pinger(addr, PingIdentifier(rand::random())).await;
     pinger.timeout(TIMEOUT);
 
     let mut replies = Vec::with_capacity(count as usize);

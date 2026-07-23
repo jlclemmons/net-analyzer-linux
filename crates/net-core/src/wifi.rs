@@ -168,8 +168,16 @@ pub async fn fetch() -> anyhow::Result<WifiInfo> {
     }
 
     let mut hits = Vec::new();
+    let mut seen_bssids = std::collections::HashSet::new();
     let mut connected_ssid = None;
 
+    // Phones commonly expose several NetworkManager "wifi" devices backed
+    // by the *same* physical radio (wlan0 for the station link, plus
+    // AP/P2P-mode virtual interfaces like ap0/wlan1) — each one reports the
+    // same scan results, so naively concatenating hits from every device
+    // double- or triple-counts every physical access point. A BSSID
+    // uniquely identifies the physical radio on the AP side, so dedupe on
+    // that regardless of which local device happened to report it.
     for wireless in &wireless_devices {
         if let Ok(active) = wireless.active_access_point().await {
             if active.as_str() != "/" {
@@ -181,7 +189,9 @@ pub async fn fetch() -> anyhow::Result<WifiInfo> {
 
         for ap_path in wireless.get_access_points().await.unwrap_or_default() {
             if let Ok(hit) = read_access_point(&conn, &ap_path).await {
-                hits.push(hit);
+                if seen_bssids.insert(hit.bssid.clone()) {
+                    hits.push(hit);
+                }
             }
         }
     }

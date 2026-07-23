@@ -6,28 +6,58 @@ and [Relm4](https://relm4.org/)/libadwaita.
 
 ## Layout
 
-- **`net-core`** — headless backend: NetworkManager D-Bus (WiFi), oFono
-  D-Bus (cellular), sysfs/`/proc` (interfaces), and DNS lookups. No UI deps,
+- **`net-core`** — headless backend: NetworkManager D-Bus (WiFi, interface
+  gateway/DNS), oFono D-Bus (cellular), sysfs/`/proc`/`ip` (interfaces, link
+  type), an embedded offline Wireshark `manuf` database (MAC vendor lookup),
+  and DNS/ping/traceroute/port-scan/speed-test/LAN-scan tools. No UI deps,
   usable from a CLI or tests on its own.
 - **`net-ui`** — adaptive Relm4/libadwaita front end (binary: `net-analyzer`)
-  with an `AdwViewStack` of Overview / WiFi / Cellular / Diagnostics pages.
+  with an `AdwViewStack` of Overview / WiFi / Cellular / Diagnostics / Speed
+  Test pages.
 
 ## Status
 
-**Phase 1 (this scaffold):** connection/interface overview, WiFi scan,
-cellular registration info, DNS lookup — all D-Bus/sysfs/userspace, no
-elevated privileges required.
+**Phase 1 (done):** connection/interface overview (with IPv4/IPv6 gateway
+and DNS, subnet mask, VPN detection), WiFi scan (grouped by SSID, per-band
+BSSID/channel/vendor), cellular registration info, DNS lookup.
 
-**Phase 2 (not yet implemented):** ping, traceroute, TCP port scan.
+**Phase 2 (done):** ping (unprivileged ICMP), traceroute (shells out to the
+system binary), TCP port scan, and an HTTP speed test against Cloudflare
+(multiple parallel streams, IPv4/IPv6 toggle across all Diagnostics tools).
 
-**Phase 3 (not yet implemented):** LAN host discovery (ARP scan).
+**Phase 3 (done):** LAN host discovery — sweeps the local subnet with
+unprivileged ICMP pings (the same mechanism `ping` uses) to prime the
+kernel's ARP cache, then reads the results back from `/proc/net/arp`. No
+raw sockets, no `arp-scan` dependency.
+
+**Cellular detail (done):** the Cellular page reads every oFono interface the
+modem actually advertises, rather than network registration alone — modem
+identity and firmware, SIM (ICCID/IMSI/own number, home PLMN, PIN state), IMS
+registration with VoLTE/SMS capability, radio access preference, packet-data
+attach state, and one block per APN context showing the addressing the network
+assigned. Roaming is derived by comparing the serving PLMN against the SIM's
+home PLMN, since an MVNO registers on a partner network and still reports
+`registered`. Subscriber identifiers are masked by default behind a "Show
+identifiers" toggle.
+
+Packaged as a `.deb` and running on FLX1s hardware. The app icon is still a
+generic placeholder.
+
+Not yet done: radio signal metrics (RSRP/RSRQ/SINR) and serving cell ID/TAC.
+oFono's `NetworkMonitor` and `org.nemomobile.ofono.CellInfo` both return
+nothing on this modem, and ModemManager's `--signal-get` reports what look
+like unconverted raw indices. The data is reachable through FuriLabs'
+`org.ofono.FuriLabs.AT` interface (`AT+CESQ`, `AT+CEREG?`) instead — note that
+this MediaTek modem returns nine `+CESQ` fields rather than the six in
+3GPP TS 27.007, so the NR field order needs pinning down empirically.
 
 ## Privileges
 
-Ping, traceroute, and ARP scan need `CAP_NET_RAW`. This project targets a
-native `.deb` (not Flatpak, whose sandbox blocks raw sockets by default) and
-will grant the capability via `setcap cap_net_raw+ep` on the installed
-binary, the same way system `ping` is set up.
+None needed. Every tool here (ping, traceroute, LAN scan included) runs
+fully unprivileged on a standard Debian/FuriOS setup — `ping`'s unprivileged
+ICMP sockets work as long as `net.ipv4.ping_group_range` allows it (the
+default), and `traceroute` is already correctly privileged as a system
+package. No `setcap`/`CAP_NET_RAW` grant is required.
 
 ## Building
 
@@ -37,7 +67,9 @@ This is a standard Cargo workspace:
 cargo build --workspace
 ```
 
-No local `cargo`/`rustc` was available in the environment this scaffold was
-written in, so none of this has been compiled yet — expect some friction
-against the exact `zbus` 5 proxy-macro API and `adw`/`gtk4` binding surface
-on first build.
+Cross-compiling for the FLX1s (aarch64):
+
+```
+PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig \
+  cargo build --release --target aarch64-unknown-linux-gnu -p net-ui
+```

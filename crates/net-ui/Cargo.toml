@@ -11,6 +11,23 @@ description = "Adaptive GNOME/Phosh network diagnostics UI for net-analyzer"
 name = "net-analyzer"
 path = "src/main.rs"
 
+[package.metadata.deb]
+maintainer = "Jeff Clemmons <jeff@antisocialparadise.net>"
+copyright = "2026, Jeff Clemmons <jeff@antisocialparadise.net>"
+section = "net"
+priority = "optional"
+depends = "$auto, libgtk-4-1, libadwaita-1-0"
+extended-description = """\
+An adaptive network diagnostics tool for GNOME and Phosh, in the vein of \
+Android's Net Analyzer: connection overview, WiFi scan (grouped by SSID, \
+per-band vendor/channel), cellular status, DNS/ping/traceroute/port-scan/\
+LAN-scan diagnostics, and an HTTP speed test. No elevated privileges \
+needed for any of it."""
+assets = [
+    ["target/release/net-analyzer", "usr/bin/", "755"],
+    ["../../data/net.antisocialparadise.NetAnalyzer.desktop", "usr/share/applications/net.antisocialparadise.NetAnalyzer.desktop", "644"],
+]
+
 [dependencies]
 net-core.workspace = true
 tokio.workspace = true

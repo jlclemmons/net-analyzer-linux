@@ -3,6 +3,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use hickory_resolver::config::{NameServerConfig, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::TokioResolver;
 
@@ -47,4 +48,39 @@ pub async fn resolve_one(target: &str, family: IpVersion) -> anyhow::Result<IpAd
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("no {family} address found for {target}"))
+}
+
+/// Best-effort reverse (PTR) lookup — `None` on any failure (no PTR record,
+/// no responsive resolver for it, timeout).
+///
+/// `nameserver`, when given, queries that server directly instead of
+/// whatever's in the system's resolver config. This matters a lot for LAN
+/// hosts: the system's configured DNS is frequently a public resolver (e.g.
+/// Cloudflare) that has never heard of a private-network hostname, while
+/// the local router usually has, from handing out the DHCP lease.
+pub async fn reverse_lookup(ip: IpAddr, nameserver: Option<IpAddr>) -> Option<String> {
+    let builder = match nameserver {
+        Some(ns) => {
+            let config =
+                ResolverConfig::from_parts(None, vec![], vec![NameServerConfig::udp_and_tcp(ns)]);
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+        }
+        None => TokioResolver::builder(TokioRuntimeProvider::default()).ok()?,
+    };
+    let resolver = builder.build().ok()?;
+
+    let lookup = tokio::time::timeout(Duration::from_secs(2), resolver.reverse_lookup(ip))
+        .await
+        .ok()?
+        .ok()?;
+
+    lookup
+        .answers()
+        .iter()
+        .find_map(|record| match &record.data {
+            hickory_resolver::proto::rr::RData::PTR(name) => {
+                Some(name.to_string().trim_end_matches('.').to_string())
+            }
+            _ => None,
+        })
 }
