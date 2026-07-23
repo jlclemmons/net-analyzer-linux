@@ -6,6 +6,7 @@ use relm4::prelude::*;
 use net_core::cellular::{CellularInfo, Context as CellularContext, ContextSettings};
 use net_core::dns::DnsLookup;
 use net_core::iface::Interface;
+use net_core::internet::{InternetStatus, PortalStatus};
 use net_core::lan::Host as LanHost;
 use net_core::ping::PingResult;
 use net_core::portscan::PortResult;
@@ -309,6 +310,16 @@ fn context_settings_lines(family: &str, settings: Option<&ContextSettings>) -> V
     lines
 }
 
+/// Renders a per-family reachability result. A failure here means that family
+/// couldn't reach the internet at all, which is the answer rather than an
+/// error, so it's shown in place of the address instead of as a warning.
+fn family_result(result: &Result<std::net::IpAddr, String>) -> String {
+    match result {
+        Ok(addr) => addr.to_string(),
+        Err(e) => format!("unreachable ({e})"),
+    }
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value {
         "yes"
@@ -387,6 +398,7 @@ impl SpeedState {
 
 pub struct AppModel {
     interfaces: Loading<Vec<Interface>>,
+    internet: Loading<InternetStatus>,
     wifi: Loading<WifiInfo>,
     cellular: Loading<CellularInfo>,
     diag_tool: DiagTool,
@@ -419,6 +431,7 @@ pub enum AppMsg {
 #[derive(Debug)]
 pub enum AppCmd {
     IfacesLoaded(Result<Vec<Interface>, String>),
+    InternetLoaded(Result<Box<InternetStatus>, String>),
     WifiLoaded(Result<WifiInfo, String>),
     /// Boxed: `CellularInfo` is by far the largest payload here, and an
     /// unboxed copy would inflate every other variant of this enum with it.
@@ -444,6 +457,8 @@ impl AppModel {
         while let Some(child) = container.first_child() {
             container.remove(&child);
         }
+
+        self.append_internet_section(container);
 
         match &self.interfaces {
             Loading::Loading => {
@@ -504,6 +519,98 @@ impl AppModel {
                     container.append(&block);
                 }
             }
+        }
+    }
+
+    /// The "Internet" block at the top of Overview: what the far end sees us
+    /// as, per family, plus the two network-shape questions that turn a vague
+    /// "no internet" into a specific one — is something intercepting HTTP,
+    /// and is IPv4 being synthesised over IPv6.
+    fn append_internet_section(&self, container: &gtk::Box) {
+        let heading = gtk::Label::new(None);
+        heading.set_markup("<b>Internet</b>");
+        heading.set_halign(gtk::Align::Start);
+        container.append(&heading);
+
+        let status = match &self.internet {
+            Loading::Loading => {
+                container.append(&status_label("Checking connectivity…"));
+                container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                return;
+            }
+            Loading::Failed(e) => {
+                container.append(&status_label(&format!("Connectivity check failed: {e}")));
+                container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                return;
+            }
+            Loading::Loaded(status) => status,
+        };
+
+        let mut lines = vec![
+            format!("Public IPv4: {}", family_result(&status.public_v4)),
+            format!("Public IPv6: {}", family_result(&status.public_v6)),
+        ];
+
+        lines.push(format!(
+            "Captive portal: {}",
+            match &status.portal {
+                PortalStatus::Online => "none detected".to_string(),
+                PortalStatus::Intercepted { status, location } => match location {
+                    Some(url) => format!("yes — HTTP {status} to {url}"),
+                    None => format!("yes — HTTP {status} instead of 204"),
+                },
+                PortalStatus::Unreachable(e) => format!("unknown — {e}"),
+            }
+        ));
+
+        match &status.nat64 {
+            Some(nat64) => {
+                lines.push(format!(
+                    "NAT64: {}/{}{}",
+                    nat64.prefix,
+                    nat64.prefix_len,
+                    if nat64.is_well_known() {
+                        " (well-known)"
+                    } else {
+                        ""
+                    }
+                ));
+                // The CLAT device is what actually carries local IPv4 traffic
+                // into that prefix, so its presence or absence is the other
+                // half of the diagnosis.
+                lines.push(format!(
+                    "CLAT: {}",
+                    match self.clat_interface() {
+                        Some(name) => format!("{name} (464XLAT active)"),
+                        None => "no local translator — IPv4 apps will fail".to_string(),
+                    }
+                ));
+            }
+            None => lines.push("NAT64: not in use (no DNS64 on this network)".to_string()),
+        }
+
+        if status.is_ipv6_only_with_nat64() {
+            lines.push(
+                "Summary: IPv6-only network — IPv4 reaches the internet only \
+                 through NAT64."
+                    .to_string(),
+            );
+        }
+
+        let body = status_label(&lines.join("\n"));
+        body.set_selectable(true);
+        container.append(&body);
+        container.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    }
+
+    /// Name of the 464XLAT translator interface, if one is up.
+    fn clat_interface(&self) -> Option<&str> {
+        match &self.interfaces {
+            Loading::Loaded(ifaces) => ifaces
+                .iter()
+                .find(|i| i.kind == net_core::iface::InterfaceKind::Clat)
+                .map(|i| i.name.as_str()),
+            _ => None,
         }
     }
 
@@ -1160,6 +1267,7 @@ impl Component for AppModel {
     ) -> ComponentParts<Self> {
         let model = AppModel {
             interfaces: Loading::Loading,
+            internet: Loading::Loading,
             wifi: Loading::Loading,
             cellular: Loading::Loading,
             diag_tool: DiagTool::Dns,
@@ -1206,6 +1314,7 @@ impl Component for AppModel {
         match msg {
             AppMsg::Refresh => {
                 self.interfaces = Loading::Loading;
+                self.internet = Loading::Loading;
                 self.wifi = Loading::Loading;
                 self.cellular = Loading::Loading;
 
@@ -1213,6 +1322,14 @@ impl Component for AppModel {
                     AppCmd::IfacesLoaded(
                         net_core::iface::list_interfaces()
                             .await
+                            .map_err(|e| e.to_string()),
+                    )
+                });
+                sender.oneshot_command(async {
+                    AppCmd::InternetLoaded(
+                        net_core::internet::fetch()
+                            .await
+                            .map(Box::new)
                             .map_err(|e| e.to_string()),
                     )
                 });
@@ -1377,7 +1494,7 @@ impl Component for AppModel {
         root: &Self::Root,
     ) {
         let is_wifi = matches!(message, AppCmd::WifiLoaded(_));
-        let is_ifaces = matches!(message, AppCmd::IfacesLoaded(_));
+        let is_ifaces = matches!(message, AppCmd::IfacesLoaded(_) | AppCmd::InternetLoaded(_));
         let is_cellular = matches!(message, AppCmd::CellularLoaded(_));
         self.update_cmd(message, sender.clone(), root);
         if is_wifi {
@@ -1402,6 +1519,12 @@ impl Component for AppModel {
             AppCmd::IfacesLoaded(result) => {
                 self.interfaces = match result {
                     Ok(v) => Loading::Loaded(v),
+                    Err(e) => Loading::Failed(e),
+                };
+            }
+            AppCmd::InternetLoaded(result) => {
+                self.internet = match result {
+                    Ok(v) => Loading::Loaded(*v),
                     Err(e) => Loading::Failed(e),
                 };
             }

@@ -40,6 +40,13 @@ home PLMN, since an MVNO registers on a partner network and still reports
 `registered`. Subscriber identifiers are masked by default behind a "Show
 identifiers" toggle.
 
+**Internet section (done):** at the top of Overview — the public address the
+far end sees for each family, NAT64 prefix discovery (RFC 7050, via a
+synthesised `AAAA` for `ipv4only.arpa`) reported alongside whether a local
+CLAT translator is up, and a captive-portal check. Together these separate
+"IPv4 is gone", "DNS is lying", "a portal is intercepting" and "genuinely
+offline", which otherwise all look identical.
+
 Packaged as a `.deb` and running on FLX1s hardware. The app icon is still a
 generic placeholder.
 

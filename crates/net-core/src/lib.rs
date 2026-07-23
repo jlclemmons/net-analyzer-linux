@@ -1,6 +1,7 @@
 pub mod cellular;
 pub mod dns;
 pub mod iface;
+pub mod internet;
 pub mod lan;
 pub mod ping;
 pub mod portscan;
