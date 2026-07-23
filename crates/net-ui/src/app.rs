@@ -780,7 +780,12 @@ impl AppModel {
             }
         }
         if let Some(revision) = &modem.revision {
-            lines.push(format!("Firmware: {revision}"));
+            // Build date rides along on the same line: on its own it reads
+            // like a separate fact, when it's really part of "which firmware".
+            lines.push(match &modem.firmware_date {
+                Some(date) => format!("Firmware: {revision} ({date})"),
+                None => format!("Firmware: {revision}"),
+            });
         }
         if let Some(version) = &modem.software_version {
             lines.push(format!("Software version: {version}"));

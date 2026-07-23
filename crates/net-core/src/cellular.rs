@@ -34,6 +34,11 @@ pub struct Modem {
     pub model: Option<String>,
     /// Firmware/baseband revision, e.g. `MOLY.NR15.R3.MP.V189`.
     pub revision: Option<String>,
+    /// When that firmware was built, e.g. `2025/11/06 19:44`. oFono drops
+    /// this; it comes from `AT+CGMR` and so is only available on a modem
+    /// exposing FuriLabs' AT interface. Kept verbatim — the format is the
+    /// modem's own and varies by vendor.
+    pub firmware_date: Option<String>,
     /// IMEI.
     pub serial: Option<String>,
     pub software_version: Option<String>,
@@ -82,6 +87,51 @@ impl Modem {
             .and_then(|p| p.split_once(',').map(|(vendor, _)| vendor))
             .filter(|vendor| !vendor.is_empty())
     }
+}
+
+/// Asks the modem when its firmware was built.
+///
+/// Wrapped in its own timeout: this is the one call here that goes out to the
+/// modem rather than reading daemon state, and a wedged modem must not stall
+/// the whole Cellular page. Any failure is `None` — the date is a nicety, and
+/// nothing else on the page depends on it.
+async fn firmware_build_date(conn: &Connection, path: &OwnedObjectPath) -> Option<String> {
+    let proxy = FuriLabsAtProxy::builder(conn)
+        .path(path.clone())
+        .ok()?
+        .build()
+        .await
+        .ok()?;
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        proxy.send_command("AT+CGMR"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    parse_cgmr_date(&response)
+}
+
+/// Pulls the build date out of an `AT+CGMR` reply.
+///
+/// The reply looks like `\r\n+CGMR: MOLY.NR15.R3.MP.V189, 2025/11/06 19:44\r\nOK\r\n`,
+/// though the `+CGMR:` prefix is optional (bare `ATI`-style replies omit it)
+/// and plenty of modems return a revision with no date at all — hence
+/// `Option`. Only the part after the first comma is taken; the revision
+/// itself already comes from oFono.
+fn parse_cgmr_date(response: &str) -> Option<String> {
+    let line = response
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && *line != "OK")?;
+
+    let payload = line.strip_prefix("+CGMR:").unwrap_or(line);
+    let (_, date) = payload.split_once(',')?;
+
+    let date = date.trim();
+    (!date.is_empty()).then(|| date.to_string())
 }
 
 /// Reads the SoC's `vendor,model` from the device tree.
@@ -286,6 +336,13 @@ trait IpMultimediaSystem {
     fn get_properties(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
 }
 
+/// FuriLabs' extension for issuing raw AT commands. Not part of upstream
+/// oFono, so everything using it must be gated on the modem advertising it.
+#[proxy(interface = "org.ofono.FuriLabs.AT", default_service = "org.ofono")]
+trait FuriLabsAt {
+    fn send_command(&self, command: &str) -> zbus::Result<String>;
+}
+
 #[proxy(interface = "org.ofono.NetworkTime", default_service = "org.ofono")]
 trait NetworkTimeIface {
     fn get_network_time(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
@@ -312,11 +369,18 @@ pub async fn fetch() -> anyhow::Result<CellularInfo> {
     let interfaces = prop_strings(&props, "Interfaces");
     let has = |iface: &str| interfaces.iter().any(|i| i == iface);
 
+    let firmware_date = if has("org.ofono.FuriLabs.AT") {
+        firmware_build_date(&conn, &path).await
+    } else {
+        None
+    };
+
     let modem = Some(Modem {
         name: opt_string(&props, "Name"),
         manufacturer: opt_string(&props, "Manufacturer"),
         model: opt_string(&props, "Model"),
         revision: opt_string(&props, "Revision"),
+        firmware_date,
         serial: opt_string(&props, "Serial"),
         software_version: opt_string(&props, "SoftwareVersionNumber"),
         online: prop_bool(&props, "Online"),
@@ -598,6 +662,32 @@ mod tests {
     #[test]
     fn declines_to_title_a_modem_with_its_firmware() {
         assert_eq!(ril_modem(None).display_name(), None);
+    }
+
+    /// The FLX1s' actual AT+CGMR reply, carriage returns and all.
+    #[test]
+    fn extracts_the_firmware_build_date() {
+        let reply = "\r\n+CGMR: MOLY.NR15.R3.MP.V189, 2025/11/06 19:44\r\nOK\r\n";
+        assert_eq!(parse_cgmr_date(reply).as_deref(), Some("2025/11/06 19:44"));
+    }
+
+    /// Plenty of modems answer with a bare revision and no date, and some
+    /// omit the `+CGMR:` prefix entirely. Neither may produce a bogus date.
+    #[test]
+    fn tolerates_replies_without_a_date() {
+        assert_eq!(parse_cgmr_date("\r\n+CGMR: MOLY.NR15.R3\r\nOK\r\n"), None);
+        assert_eq!(parse_cgmr_date("\r\nOK\r\n"), None);
+        assert_eq!(parse_cgmr_date(""), None);
+        assert_eq!(
+            parse_cgmr_date("\r\nEC25EFAR06A11M4G, 2020/01/09\r\nOK\r\n").as_deref(),
+            Some("2020/01/09")
+        );
+    }
+
+    /// A trailing comma with nothing after it is not a date.
+    #[test]
+    fn rejects_an_empty_date_field() {
+        assert_eq!(parse_cgmr_date("\r\n+CGMR: MOLY.NR15,   \r\nOK\r\n"), None);
     }
 
     /// The device tree lists board before SoC, and NUL-terminates the last
