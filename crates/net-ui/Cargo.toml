@@ -5,18 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Adaptive GNOME/Phosh network diagnostics UI for net-analyzer"
+description = "Adaptive network diagnostics for GNOME and Phosh"
 
 [[bin]]
 name = "net-analyzer"
 path = "src/main.rs"
 
 [package.metadata.deb]
+# The crate is net-ui but the product — and the binary — is net-analyzer.
+name = "net-analyzer"
 maintainer = "Jeff Clemmons <jeff@antisocialparadise.net>"
 copyright = "2026, Jeff Clemmons <jeff@antisocialparadise.net>"
 section = "net"
 priority = "optional"
-depends = "$auto, libgtk-4-1, libadwaita-1-0"
+depends = "$auto, libgtk-4-1, libadwaita-1-0, iproute2"
+# traceroute is the one tool that shells out to a system binary; everything
+# else is in-process. The app runs fine without it — only that one tab fails —
+# so it is a recommendation rather than a hard dependency.
+recommends = "traceroute"
 extended-description = """\
 An adaptive network diagnostics tool for GNOME and Phosh, in the vein of \
 Android's Net Analyzer: connection overview, WiFi scan (grouped by SSID, \
@@ -26,6 +32,8 @@ needed for any of it."""
 assets = [
     ["target/release/net-analyzer", "usr/bin/", "755"],
     ["../../data/net.antisocialparadise.NetAnalyzer.desktop", "usr/share/applications/net.antisocialparadise.NetAnalyzer.desktop", "644"],
+    ["../../data/net.antisocialparadise.NetAnalyzer.metainfo.xml", "usr/share/metainfo/net.antisocialparadise.NetAnalyzer.metainfo.xml", "644"],
+    ["../../data/icons/hicolor/scalable/apps/net.antisocialparadise.NetAnalyzer.svg", "usr/share/icons/hicolor/scalable/apps/net.antisocialparadise.NetAnalyzer.svg", "644"],
 ]
 
 [dependencies]
