@@ -859,12 +859,18 @@ impl AppModel {
                 ));
                 // The CLAT device is what actually carries local IPv4 traffic
                 // into that prefix, so its presence or absence is the other
-                // half of the diagnosis.
+                // half of the diagnosis — but only when IPv4 has no native
+                // path. A dual-stack bearer can advertise DNS64 and route
+                // IPv4 directly at the same time, and there a missing
+                // translator is the correct state rather than a fault.
                 lines.push(format!(
                     "CLAT: {}",
-                    match self.clat_interface() {
-                        Some(name) => format!("{name} (464XLAT active)"),
-                        None => "no local translator — IPv4 apps will fail".to_string(),
+                    match (self.clat_interface(), status.public_v4.is_ok()) {
+                        (Some(name), false) => format!("{name} (464XLAT active)"),
+                        (Some(name), true) =>
+                            format!("{name} (up, unused — native IPv4 available)"),
+                        (None, true) => "not needed — native IPv4 available".to_string(),
+                        (None, false) => "no local translator — IPv4 apps will fail".to_string(),
                     }
                 ));
             }
