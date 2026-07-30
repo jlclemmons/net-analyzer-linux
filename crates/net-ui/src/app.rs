@@ -9,7 +9,7 @@ use relm4::prelude::*;
 
 use net_core::cellular::{CellularInfo, Context as CellularContext, ContextSettings};
 use net_core::dns::{RecordLookup, RecordType};
-use net_core::iface::Interface;
+use net_core::iface::{Interface, InterfaceKind};
 use net_core::internet::{InternetStatus, PortalStatus};
 use net_core::lan::Host as LanHost;
 use net_core::ping::PingResult;
@@ -828,8 +828,23 @@ impl AppModel {
         };
         inner.append(&section_heading(heading_icon, "Internet"));
 
+        // An address reported here is whatever the far end saw, which is this
+        // host's own IPv4 in neither of the two cases below — the operator's
+        // NAT64 pool on a 464XLAT bearer, the tunnel's egress on a VPN. Left
+        // unqualified, the line reads as native IPv4.
+        let v4_exit = self.ipv4_exit_interface();
+        let v4_tunnel = self.ipv4_vpn_interface();
+        let v4_note = match (v4_tunnel, v4_exit) {
+            _ if status.public_v4.is_err() => String::new(),
+            (Some(vpn), _) => format!(" (via VPN {})", vpn.name),
+            (None, Some(exit)) if exit.kind == InterfaceKind::Clat => {
+                format!(" (translated via {})", exit.name)
+            }
+            _ => String::new(),
+        };
+
         let mut lines = vec![
-            format!("Public IPv4: {}", family_result(&status.public_v4)),
+            format!("Public IPv4: {}{v4_note}", family_result(&status.public_v4)),
             format!("Public IPv6: {}", family_result(&status.public_v6)),
         ];
 
@@ -863,21 +878,37 @@ impl AppModel {
                 // path. A dual-stack bearer can advertise DNS64 and route
                 // IPv4 directly at the same time, and there a missing
                 // translator is the correct state rather than a fault.
+                //
+                // "Native" has to be read off the routing table, not off the
+                // IPv4 probe: a working CLAT is exactly what makes that probe
+                // succeed, so keying on it would report a healthy 464XLAT as
+                // an unused translator alongside native IPv4.
                 lines.push(format!(
                     "CLAT: {}",
-                    match (self.clat_interface(), status.public_v4.is_ok()) {
-                        (Some(name), false) => format!("{name} (464XLAT active)"),
-                        (Some(name), true) =>
-                            format!("{name} (up, unused — native IPv4 available)"),
-                        (None, true) => "not needed — native IPv4 available".to_string(),
-                        (None, false) => "no local translator — IPv4 apps will fail".to_string(),
+                    match (self.clat_interface(), v4_exit) {
+                        // Named after the exit rather than the first CLAT
+                        // device found: a phone can run a second translator
+                        // for MMS, and the one carrying the default route is
+                        // the one this line is about.
+                        (Some(_), Some(exit)) if exit.kind == InterfaceKind::Clat =>
+                            format!("{} (464XLAT active)", exit.name),
+                        (Some(name), Some(exit)) =>
+                            format!("{name} (up, unused — native IPv4 via {})", exit.name),
+                        // Up, but nothing routes IPv4 through it: the one case
+                        // where a running clatd is itself the fault.
+                        (Some(name), None) =>
+                            format!("{name} (up but carrying no IPv4 — IPv4 apps will fail)"),
+                        (None, Some(exit)) if exit.kind != InterfaceKind::Clat =>
+                            format!("not needed — native IPv4 via {}", exit.name),
+                        (None, _) => "no local translator — IPv4 apps will fail".to_string(),
                     }
                 ));
             }
             None => lines.push("NAT64: not in use (no DNS64 on this network)".to_string()),
         }
 
-        if status.is_ipv6_only_with_nat64() {
+        let native_v4 = v4_exit.is_some_and(|exit| exit.kind != InterfaceKind::Clat);
+        if status.is_ipv6_only_with_nat64(native_v4) {
             lines.push(
                 "Summary: IPv6-only network — IPv4 reaches the internet only \
                  through NAT64."
@@ -966,8 +997,30 @@ impl AppModel {
         match &self.interfaces {
             Loading::Loaded(ifaces) => ifaces
                 .iter()
-                .find(|i| i.kind == net_core::iface::InterfaceKind::Clat)
+                .find(|i| i.kind == InterfaceKind::Clat)
                 .map(|i| i.name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The interface public IPv4 traffic actually leaves by, which is what
+    /// separates a native IPv4 path from one translated through a CLAT.
+    /// `None` while the interface list is still loading as well as when
+    /// there's genuinely no IPv4 route out — both mean "no native IPv4 to
+    /// report", which is the conservative reading.
+    fn ipv4_exit_interface(&self) -> Option<&Interface> {
+        match &self.interfaces {
+            Loading::Loaded(ifaces) => ifaces.iter().find(|i| i.ipv4_default_exit),
+            _ => None,
+        }
+    }
+
+    /// The VPN tunnel IPv4 is currently being routed into, if any. Kept apart
+    /// from [`Self::ipv4_exit_interface`] because a tunnel says nothing about
+    /// what the network underneath it offers.
+    fn ipv4_vpn_interface(&self) -> Option<&Interface> {
+        match &self.interfaces {
+            Loading::Loaded(ifaces) => ifaces.iter().find(|i| i.ipv4_vpn_exit),
             _ => None,
         }
     }

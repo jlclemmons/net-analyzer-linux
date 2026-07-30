@@ -45,12 +45,17 @@ pub struct InternetStatus {
 }
 
 impl InternetStatus {
-    /// True when IPv6 works, IPv4 doesn't, and the network is synthesising
-    /// IPv6 for IPv4 destinations — i.e. an IPv6-only bearer with NAT64,
-    /// which is what any IPv4 traffic on such a network is being translated
-    /// through.
-    pub fn is_ipv6_only_with_nat64(&self) -> bool {
-        self.public_v6.is_ok() && self.public_v4.is_err() && self.nat64.is_some()
+    /// True when IPv6 works, IPv4 has no native path, and the network is
+    /// synthesising IPv6 for IPv4 destinations — i.e. an IPv6-only bearer
+    /// with NAT64, which is what any IPv4 traffic on such a network is being
+    /// translated through.
+    ///
+    /// `native_v4` has to come from the caller's view of the routing table:
+    /// `public_v4` succeeding says only that IPv4 reached the internet
+    /// somehow, and on exactly the networks this describes it reaches it
+    /// through a CLAT.
+    pub fn is_ipv6_only_with_nat64(&self, native_v4: bool) -> bool {
+        self.public_v6.is_ok() && !native_v4 && self.nat64.is_some()
     }
 }
 

@@ -39,6 +39,16 @@ pub struct Interface {
     pub tx_bytes: u64,
     pub ipv4: IpFamilyInfo,
     pub ipv6: IpFamilyInfo,
+    /// True for the interface carrying IPv4 off this link. Which interface
+    /// that is — rather than whether an IPv4 probe succeeds — is the only way
+    /// to tell a native IPv4 path from a translated one: a working CLAT makes
+    /// IPv4 reach the internet perfectly well. A VPN is resolved through to
+    /// the bearer underneath it, so this stays an answer about the network.
+    pub ipv4_default_exit: bool,
+    /// True for a VPN tunnel that IPv4 traffic is currently routed into,
+    /// which is what makes the public IPv4 address the tunnel's rather than
+    /// this network's.
+    pub ipv4_vpn_exit: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -112,6 +122,8 @@ struct NmIpInfo {
 
 pub async fn list_interfaces() -> anyhow::Result<Vec<Interface>> {
     let conn = Connection::system().await.ok();
+    // Asked once, then matched against each interface's name below.
+    let v4_exit = ipv4_exit();
     let mut interfaces = Vec::new();
 
     for entry in fs::read_dir("/sys/class/net")? {
@@ -176,6 +188,8 @@ pub async fn list_interfaces() -> anyhow::Result<Vec<Interface>> {
             .filter(|&v| v > 0)
             .map(|v| v as u32);
         let (rx_bytes, tx_bytes) = read_counters(&base).unwrap_or((0, 0));
+        let ipv4_default_exit = v4_exit.bearer.as_deref() == Some(name.as_str());
+        let ipv4_vpn_exit = v4_exit.vpn.as_deref() == Some(name.as_str());
 
         let nm_info = match &conn {
             Some(conn) => read_nm_ip_info(conn, &name).await.unwrap_or_default(),
@@ -201,6 +215,8 @@ pub async fn list_interfaces() -> anyhow::Result<Vec<Interface>> {
                 gateway: nm_info.gateway6,
                 dns: nm_info.dns6,
             },
+            ipv4_default_exit,
+            ipv4_vpn_exit,
         });
     }
 
@@ -262,6 +278,97 @@ fn extract_nameservers(data: Vec<HashMap<String, OwnedValue>>) -> Vec<String> {
                 .map(|address| crate::canonical_ip(&address))
         })
         .collect()
+}
+
+/// A public address used purely as a route-lookup target — nothing is ever
+/// sent to it. Cloudflare's resolver, for symmetry with the other probes.
+const V4_ROUTE_TARGET: &str = "1.1.1.1";
+
+/// Where IPv4 leaves this host, in the two parts that answer different
+/// questions.
+#[derive(Default)]
+struct V4Exit {
+    /// The bearer-level exit: the interface carrying IPv4 off the link, with
+    /// any VPN resolved through to what the network itself provides. `None`
+    /// means there's no IPv4 route out at all.
+    bearer: Option<String>,
+    /// The tunnel currently capturing IPv4, when one is.
+    vpn: Option<String>,
+}
+
+/// Resolves both halves of [`V4Exit`].
+///
+/// Asking the routing table is the only way to tell a native IPv4 path from
+/// one translated through a CLAT: a reachability probe succeeds either way,
+/// because making IPv4 reachable is exactly what a working CLAT does.
+/// `ip route get` resolves it the way the kernel actually would, policy rules
+/// and non-main tables included — parsing `/proc/net/route` would see only
+/// the main table, and a CLAT's default route can live elsewhere.
+///
+/// A full-tunnel VPN is the case that needs unpicking: WireGuard's fwmark
+/// rule sends the lookup into its own table, so `route get` answers `wg0`,
+/// which says nothing about whether the *network* offers IPv4 — and calling a
+/// tunnel "native IPv4" is exactly the error this is meant to avoid. The
+/// bearer's own default route, one table down, is the answer to that.
+fn ipv4_exit() -> V4Exit {
+    let Some(dev) = route_get_device() else {
+        return V4Exit::default();
+    };
+    if !is_vpn_device(&dev) {
+        return V4Exit {
+            bearer: Some(dev),
+            vpn: None,
+        };
+    }
+    V4Exit {
+        bearer: main_default_device(),
+        vpn: Some(dev),
+    }
+}
+
+/// The device the kernel picks for [`V4_ROUTE_TARGET`] right now, policy
+/// rules included.
+fn route_get_device() -> Option<String> {
+    let entries = ip_json(&["-j", "-4", "route", "get", V4_ROUTE_TARGET])?;
+    entries
+        .first()?
+        .get("dev")
+        .and_then(|d| d.as_str())
+        .map(str::to_string)
+}
+
+/// The lowest-metric IPv4 default route in the main table, skipping tunnels —
+/// i.e. the path the network itself hands out.
+fn main_default_device() -> Option<String> {
+    let entries = ip_json(&["-j", "-4", "route", "show", "default"])?;
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let dev = entry.get("dev").and_then(|d| d.as_str())?;
+            (!is_vpn_device(dev)).then(|| {
+                let metric = entry.get("metric").and_then(|m| m.as_u64()).unwrap_or(0);
+                (metric, dev.to_string())
+            })
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, dev)| dev)
+}
+
+/// Same rule the interface listing classifies by: a `tun`-kind device is a
+/// VPN unless its name marks it as a CLAT, which is also `tun`.
+fn is_vpn_device(name: &str) -> bool {
+    !name.starts_with("clat")
+        && read_link_details(name)
+            .kind
+            .as_deref()
+            .is_some_and(|k| VPN_LINK_KINDS.contains(&k))
+}
+
+/// Shared `ip -j …` invocation: absent or unparseable output is `None`, never
+/// an error — every caller has a sensible answer for "couldn't tell".
+fn ip_json(args: &[&str]) -> Option<Vec<serde_json::Value>> {
+    let output = std::process::Command::new("ip").args(args).output().ok()?;
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn read_sysfs_num<T: std::str::FromStr>(base: &Path, file: &str) -> Option<T> {
